@@ -167,9 +167,10 @@ input[type=range]{width:100%;accent-color:var(--green);margin:10px 0 4px;height:
 
 /* ── Modal ── */
 .overlay{position:fixed;inset:0;background:rgba(0,0,0,.8);display:flex;align-items:flex-end;z-index:1100;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
-.mbox{background:var(--card);border-radius:24px 24px 0 0;padding:22px 20px calc(22px + env(safe-area-inset-bottom));width:100%;max-width:480px;margin:0 auto;border-top:1px solid var(--border);max-height:92vh;overflow-y:auto;animation:up .22s ease}
+.mbox{background:var(--card);border-radius:24px 24px 0 0;padding:22px 20px calc(22px + env(safe-area-inset-bottom));width:100%;max-width:480px;margin:0 auto;border-top:1px solid var(--border);max-height:92vh;overflow-y:auto;overscroll-behavior:contain;animation:up .22s ease}
 @keyframes up{from{transform:translateY(30px);opacity:0}to{transform:none;opacity:1}}
-.mhandle{width:36px;height:4px;background:var(--border);border-radius:99px;margin:0 auto 16px}
+.mhandle{position:relative;width:36px;height:4px;background:var(--border);border-radius:99px;margin:0 auto 16px}
+.mhandle::before{content:'';position:absolute;top:-14px;bottom:-14px;left:-60px;right:-60px}
 .mtitle{font-weight:800;font-size:19px;margin-bottom:16px}
 .set-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--border)}
 .set-row:last-child{border-bottom:none}
@@ -201,7 +202,7 @@ input[type=range]{width:100%;accent-color:var(--green);margin:10px 0 4px;height:
 <div id="root" hidden></div>
 <div id="modal"></div>
 <div id="toast" role="status" aria-live="polite"></div>
-<input id="file-csv" type="file" accept=".csv,text/csv,text/plain" hidden/>
+<input id="file-csv" type="file" accept=".csv,text/csv,text/plain,.pdf,application/pdf" hidden/>
 <input id="file-backup" type="file" accept=".json,application/json" hidden/>
 
 <script>
@@ -459,7 +460,7 @@ function normalizeTx(t){
   const type=t.type==='einnahme'?'einnahme':'ausgabe';
   return {id:String(t.id??uid()),date:/^\d{4}-\d{2}-\d{2}$/.test(t.date)?t.date:todayISO(),
     description:String(t.description||'Buchung'),purpose:String(t.purpose||''),category:String(t.category||'Sonstiges'),
-    amount,type,src:t.src==='import'?'import':'manual',btext:String(t.btext||''),bankCat:String(t.bankCat||''),catManual:!!t.catManual,skip:!!t.skip,...(t.ik?{ik:String(t.ik)}:{})};
+    amount,type,src:t.src==='import'?'import':'manual',btext:String(t.btext||''),bankCat:String(t.bankCat||''),catManual:!!t.catManual,skip:!!t.skip,...(t.ik?{ik:String(t.ik)}:{}),...(t.pdf?{pdf:1}:{})};
 }
 function hydrate(raw){
   const s=freshState();
@@ -691,7 +692,13 @@ function mergeImported(txs){
     const k=ek(t);have[k]=(have[k]||0)+1;(existing[k]??=[]).push(t);(byLoose[loose(t)]??=[]).push(t);
   }
   const used=new Set();
-  const fill=(e,t)=>{used.add(e);if(!e.btext)e.btext=t.btext;if(t.bankCat)e.bankCat=t.bankCat;};   // details older imports lacked
+  const fill=(e,t)=>{
+    used.add(e);
+    if(e.pdf){   // booking first came from a PDF statement: the CSV row has the exact payee/purpose → upgrade it
+      e.description=t.description;e.purpose=t.purpose;e.btext=t.btext;e.bankCat=t.bankCat;e.ik=key(t);delete e.pdf;
+      if(!e.catManual)e.category=t.category;
+    }else{if(!e.btext)e.btext=t.btext;if(t.bankCat)e.bankCat=t.bankCat;}   // details older imports lacked
+  };
   // Pass 1: exact matches for every row. Pass 2: only the leftovers are compared loosely, so the
   // result no longer depends on the order of the rows in the file.
   const seen={},left=[];
@@ -704,7 +711,7 @@ function mergeImported(txs){
     // Same booking exported in another format (CAMT vs. "mit Kategorien") may spell payee/reference differently:
     // match on date + amount + type + first word of the payee.
     const fw=firstWord(t);
-    const twin=(byLoose[loose(t)]||[]).find(e=>!used.has(e)&&(!fw||!firstWord(e)||firstWord(e)===fw||payeeKey(e.description).includes(fw)||payeeKey(t.description).includes(firstWord(e))));
+    const twin=(byLoose[loose(t)]||[]).find(e=>!used.has(e)&&(e.pdf||!fw||!firstWord(e)||firstWord(e)===fw||payeeKey(e.description).includes(fw)||payeeKey(t.description).includes(firstWord(e))));
     if(twin){fill(twin,t);continue;}
     t.ik=key(t);add.push(t);
   }
@@ -713,12 +720,144 @@ function mergeImported(txs){
   return {added:add.length,dupes:txs.length-add.length};
 }
 
+// ── PDF bank statements (Sparkasse "Kontoauszug") ────────────────────────────
+// pdf.js is bundled with the app (vendor/pdfjs) and loaded only when a PDF is imported – the file never leaves the device.
+let pdfjsReady=null;
+function loadPdfJs(){
+  if(window.pdfjsLib)return Promise.resolve(window.pdfjsLib);
+  if(!pdfjsReady)pdfjsReady=new Promise((res,rej)=>{
+    const sc=document.createElement('script');sc.src='vendor/pdfjs/pdf.min.js';
+    sc.onload=()=>{window.pdfjsLib.GlobalWorkerOptions.workerSrc='vendor/pdfjs/pdf.worker.min.js';res(window.pdfjsLib);};
+    sc.onerror=()=>{pdfjsReady=null;rej(new Error('Das PDF-Modul konnte nicht geladen werden. Bitte einmal mit Internetverbindung erneut versuchen.'));};
+    document.head.appendChild(sc);
+  });
+  return pdfjsReady;
+}
+/** Text lines (top to bottom) of every page: [{text,x0}], reconstructed from pdf.js text items. */
+async function pdfPages(buf){
+  const lib=await loadPdfJs();
+  let doc;
+  try{doc=await lib.getDocument({data:new Uint8Array(buf),isEvalSupported:false}).promise;}
+  catch(e){throw new Error(e&&e.name==='PasswordException'?'Das PDF ist passwortgeschützt.':'Die PDF-Datei konnte nicht gelesen werden.');}
+  const pages=[];
+  for(let n=1;n<=doc.numPages;n++){
+    const tc=await (await doc.getPage(n)).getTextContent();
+    const items=tc.items.filter(i=>i.str&&i.str.trim()).map(i=>({s:i.str,x0:i.transform[4],x1:i.transform[4]+(i.width||0),y:i.transform[5]}));
+    items.sort((a,b)=>b.y-a.y||a.x0-b.x0);
+    const lines=[];
+    for(const it of items){const L=lines[lines.length-1];if(L&&Math.abs(L.y-it.y)<=2.5)L.items.push(it);else lines.push({y:it.y,items:[it]});}
+    pages.push(lines.map(L=>{
+      L.items.sort((a,b)=>a.x0-b.x0);let t='',px=null;
+      for(const it of L.items){if(px!==null&&!/^\s/.test(it.s)&&!/\s$/.test(t)&&it.x0-px>0.8)t+=' ';t+=it.s.replace(/\s+$/,'');px=it.x1;}
+      return {text:t.trim(),x0:L.items[0].x0};
+    }));
+  }
+  return pages;
+}
+const STMT_AMT=/(-?\d{1,3}(?:\.\d{3})*,\d{2}-?)$/;
+const stmtNum=v=>(v.includes('-')?-1:1)*parseFloat(v.replace(/[.\-]/g,'').replace(',','.'));
+/**
+ * Reads the bookings of a Sparkasse statement from its text lines and VERIFIES them against the printed balances:
+ * opening balance + all bookings must equal the closing balance to the cent – otherwise nothing is imported.
+ * Booking = line starting with a date and ending with an amount; the indented lines below it are payee/purpose.
+ */
+function parseStatement(pages){
+  const startRe=/^(\d{2}\.\d{2}\.\d{4})\s+(.*?)\s+(-?\d{1,3}(?:\.\d{3})*,\d{2}-?)$/;
+  let opening=null,closing=null,cur=null,done=false;const bookings=[];
+  for(const lines of pages){
+    if(done)break;
+    const dateX=Math.min(...lines.filter(l=>startRe.test(l.text)).map(l=>l.x0),Infinity);
+    for(const l of lines){
+      const t=l.text;let m;
+      if(/^Kontostand am \d{2}\.\d{2}\.\d{4}.*\bAuszug\b/i.test(t)&&(m=STMT_AMT.exec(t))){opening=stmtNum(m[1]);cur=null;continue;}
+      if(/^Kontostand am \d{2}\.\d{2}\.\d{4}\s+um\b/i.test(t)&&(m=STMT_AMT.exec(t))){closing=stmtNum(m[1]);done=true;break;}   // everything after (Anlagen, Hinweise) is ignored
+      if((m=startRe.exec(t))){
+        const [d,mo,y]=m[1].split('.');
+        cur={date:`${y}-${mo}-${d}`,btext:m[2].trim(),amount:stmtNum(m[3]),lines:[]};bookings.push(cur);continue;
+      }
+      if(cur&&isFinite(dateX)&&l.x0>=dateX+40)cur.lines.push(t);   // indented text belongs to the current booking
+    }
+  }
+  if(opening==null||closing==null)throw new Error('Anfangs- oder Endsaldo im PDF nicht gefunden. Bitte den Kontoauszug direkt als PDF von der Sparkasse verwenden (kein Foto oder Scan). Es wurde nichts importiert.');
+  if(!bookings.length)throw new Error('Keine Buchungen im PDF gefunden.');
+  const total=round2(sum(bookings,b=>b.amount));
+  if(Math.abs(opening+total-closing)>0.005)throw new Error(`Prüfsumme stimmt nicht: Anfangssaldo ${fmt2(opening)} + Buchungen ${fmt2(total)} = ${fmt2(opening+total)}, im Auszug steht aber ${fmt2(closing)}. Es wurde nichts importiert, damit keine falschen Zahlen entstehen.`);
+  return {opening,closing,total,bookings};
+}
+const normNs=s=>String(s).toLowerCase().replace(/\s+/g,'');
+/** Text after the first n non-space characters. */
+function cutAfter(text,n){let c=0;for(let i=0;i<text.length;i++){if(!/\s/.test(text[i])&&++c===n)return text.slice(i+1).trim();}return '';}
+/** The PDF uses other booking-type wording than the CSV; map it so the category rules work for both. */
+function normPdfBtext(bt,text){
+  const s=bt.replace(/\s*\/\s*Wert:.*$/i,'').trim(),l=s.toLowerCase();
+  if(/barauszahlung|geldautomat/.test(l))return 'BARGELDAUSZAHLUNG';
+  if(/bar(geld)?einzahlung/.test(l))return 'BARGELDEINZAHLUNG SB';
+  if(/entgelt|abschluss/.test(l))return 'ENTGELTABSCHLUSS';
+  if(/kreditkarte/.test(l))return 'EIGENE KREDITKARTENABRECHN.';
+  if(/lohn|gehalt|rente|pension/.test(l))return 'LOHN GEHALT';
+  if(/lastschrift/.test(l))return /Debitk\.|Zahl\.System|Apple Pay/i.test(text)?'KARTENZAHLUNG':'FOLGELASTSCHRIFT';
+  if(/gutschrift|gutschr/.test(l))return /dauerauftr/.test(l)?'GUTSCHR. UEBERW. DAUERAUFTR':'GUTSCHR. UEBERWEISUNG';
+  if(/dauerauftrag/.test(l))return 'DAUERAUFTRAG';
+  if(/überw|ueberw/.test(l))return 'UEBERWEISUNG';
+  return s.toUpperCase().slice(0,40);
+}
+/** The PDF has no separate payee column. Payees already known from CSV imports are recognised at the start of the text;
+ *  otherwise the first printed line is used. Only CSV-born bookings teach payees (a wrong guess must not reinforce itself). */
+function knownPayees(){
+  const seen=new Map();
+  for(const t of S.transactions)if(t.src==='import'&&!t.pdf){const n=normNs(t.description);if(n.length>=5&&!seen.has(n))seen.set(n,t.description);}
+  return [...seen].map(([n,d])=>({n,d})).sort((a,b)=>b.n.length-a.n.length);
+}
+function statementToTxs(st){
+  const known=knownPayees();
+  return st.bookings.map(b=>{
+    const isIncome=b.amount>0;
+    const text=b.lines.join(' ').replace(/\s+/g,' ').replace(/\s*(Gläubiger-ID|Mandatsref\w*):?\s*\S+/gi,'').replace(/\s*\b[0-9a-f]{24,}\b/gi,'').trim();
+    const flow=normNs(text);
+    let desc='',purpose='';
+    const k=known.find(x=>flow.startsWith(x.n));
+    if(k){desc=k.d;purpose=cutAfter(text,k.n.length);}
+    else{
+      let first=(b.lines[0]||'').replace(/\s*(Gläubiger-ID|Mandatsref\w*).*$/i,'').trim();
+      if(first.length>40){const c=first.lastIndexOf(' ',40);first=first.slice(0,c>15?c:40);}
+      desc=first||b.btext.replace(/\s*\/\s*Wert:.*$/i,'');
+      purpose=first?cutAfter(text,normNs(first).length):text;
+    }
+    const btext=normPdfBtext(b.btext,text);
+    return {id:uid(),date:b.date,description:desc.slice(0,70),purpose:purpose.slice(0,140),btext,bankCat:'',amount:Math.abs(round2(b.amount)),
+      type:isIncome?'einnahme':'ausgabe',category:categorize(desc,purpose,btext,isIncome,''),src:'import',pdf:1,catManual:false,
+      skip:!!S.skipRules[ruleKey(desc,isIncome)]};
+  });
+}
+/** PDF vs. existing bookings: same date + type + amount = same booking (the PDF's payee text is unreliable). Counted, so
+ *  two identical bookings on one day stay two, and the result does not depend on the order of the rows. */
+function mergePdf(txs){
+  const k=t=>[t.date,t.type,t.amount.toFixed(2)].join('|');
+  const have={};
+  for(const t of S.transactions)if(t.src==='import')(have[k(t)]??=[]).push(t);
+  const add=[];
+  for(const t of txs){const arr=have[k(t)];if(arr&&arr.length){const e=arr.shift();if(!e.btext)e.btext=t.btext;}else add.push(t);}
+  S.transactions=[...add,...S.transactions];
+  sortTx(S.transactions);
+  return {added:add.length,dupes:txs.length-add.length};
+}
+async function importPdf(buf){
+  const st=parseStatement(await pdfPages(buf));
+  const txs=statementToTxs(st);
+  const {added,dupes}=mergePdf(txs);
+  recategorizeAll();save();
+  const dates=txs.map(t=>t.date).sort();
+  U.importMsg={type:'g',text:`PDF-Kontoauszug gelesen: ${txs.length} Buchungen vom ${fmtDate(dates[0])} bis ${fmtDate(dates[dates.length-1])}. ✓ Kontostand geprüft: ${fmt2(st.opening)} ${st.total<0?'−':'+'} ${fmt2(Math.abs(st.total))} = ${fmt2(st.closing)}. ${added} neu importiert${dupes?`, ${dupes} bereits vorhanden`:''}.`};
+  toast(`${added} Buchungen importiert`);
+}
+
 async function importFile(file){
   if(!file)return;
-  if(/\.pdf$/i.test(file.name)||file.type.includes('pdf')){toast('PDF wird nicht unterstützt – bitte als CSV exportieren.','err');return;}
   U.loading=true;U.importMsg=null;S.tab='analytics';render();
   try{
-    const text=decodeBytes(await file.arrayBuffer());
+    const buf=await file.arrayBuffer();
+    if(new TextDecoder('latin1').decode(new Uint8Array(buf,0,Math.min(5,buf.byteLength)))==='%PDF-'){await importPdf(buf);U.loading=false;render();return;}
+    const text=decodeBytes(buf);
     const {txs,skipped,hasBankCats}=parseBankCSV(text);
     const {added,dupes}=mergeImported(txs);
     recategorizeAll();
@@ -1509,7 +1648,7 @@ function renderTxs(){
   const cats=[...new Set(S.transactions.map(t=>t.category))].sort();
   return `
     <div class="row2">
-      <button class="btn-g" data-act="importCsv">📥 CSV importieren</button>
+      <button class="btn-g" data-act="importCsv">📥 Auszug importieren</button>
       <button class="btn-g" data-act="exportCsv">📤 Für Excel exportieren</button>
     </div>
     ${S.transactions.length?`<div class="toolbar">
@@ -1527,7 +1666,7 @@ function renderAnalytics(f){
   const upload=`
     <button class="upload-zone" data-act="importCsv" id="drop">
       <div style="font-size:36px;margin-bottom:8px">🏦</div>
-      <div style="font-weight:700;margin-bottom:4px">Kontoauszug (CSV) importieren</div>
+      <div style="font-weight:700;margin-bottom:4px">Kontoauszug importieren (PDF oder CSV)</div>
       <div class="note">Tippen oder Datei hierher ziehen · Doppelte Buchungen werden automatisch erkannt</div>
     </button>`;
   const a=buildAnalytics(U.anaRange);
@@ -1542,7 +1681,8 @@ function renderAnalytics(f){
           <li><b>Exportieren</b> → Format <b>CSV-CAMT V2</b> (oder CSV-MT940)</li>
           <li>Datei hier importieren ✅</li>
         </ol>
-        <div class="note" style="margin-top:8px">Andere Banken: jede CSV mit Spalten wie „Buchungstag“ und „Betrag“ funktioniert in der Regel. PDF-Auszüge werden nicht unterstützt.</div>
+        <div class="note" style="margin-top:8px"><b>Monatlicher PDF-Kontoauszug:</b> einfach direkt hier importieren. Die App liest die Buchungen und prüft, dass Anfangssaldo + Buchungen = Endsaldo ergibt – stimmt das nicht, wird nichts importiert. Es muss ein Text-PDF der Sparkasse sein (kein Foto/Scan).</div>
+        <div class="note" style="margin-top:8px">Andere Banken: jede CSV mit Spalten wie „Buchungstag“ und „Betrag“ funktioniert in der Regel.</div>
       </div>`;
   }
   const insights=buildInsights(a,f);
@@ -2030,6 +2170,33 @@ $('file-backup').addEventListener('change',async e=>{
   e.preventDefault();
   if(ev==='drop'&&e.dataTransfer.files[0])importFile(e.dataTransfer.files[0]);
 }));
+
+// ── Swipe down to close sheets ───────────────────────────────────────────────
+// Drag the sheet down from its handle (or from anywhere while it is scrolled to the top) to dismiss it, like a native sheet.
+(function(){
+  const host=$('modal');let box=null,y0=0,dy=0,t0=0,on=false;
+  host.addEventListener('touchstart',e=>{
+    const b=e.target.closest('.mbox');if(!b||e.touches.length!==1)return;
+    const handle=!!e.target.closest('.mhandle');
+    if(!handle&&b.scrollTop>0)return;
+    box=b;y0=e.touches[0].clientY;dy=0;t0=Date.now();on=true;b.style.transition='none';
+  },{passive:true});
+  host.addEventListener('touchmove',e=>{
+    if(!on)return;
+    dy=e.touches[0].clientY-y0;
+    if(dy>0){box.style.transform=`translateY(${dy}px)`;if(e.cancelable)e.preventDefault();}
+    else{box.style.transform='';dy=0;}
+  },{passive:false});
+  const end=()=>{
+    if(!on)return;on=false;
+    const b=box;box=null;
+    const fast=dy/Math.max(1,Date.now()-t0)>0.5;
+    b.style.transition='transform .2s ease';
+    if(dy>110||(dy>50&&fast)){b.style.transform='translateY(100%)';setTimeout(()=>{if(U.modal)closeModal();},190);}
+    else b.style.transform='';
+  };
+  host.addEventListener('touchend',end);host.addEventListener('touchcancel',end);
+})();
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
 load();
