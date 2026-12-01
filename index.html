@@ -189,6 +189,10 @@ input[type=range]{width:100%;accent-color:var(--green);margin:10px 0 4px}
 @keyframes tin{from{opacity:0;transform:translateY(-10px)}to{opacity:1;transform:none}}
 .fade{animation:fin .25s ease both}
 @keyframes fin{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+.sch{display:grid;grid-template-columns:52px 1fr 1fr 1fr 1.25fr;gap:4px;padding:6px 0;border-top:1px solid var(--border);font-size:12px;text-align:right}
+.sch>:first-child{text-align:left;color:var(--muted)}
+.sch.h{color:var(--muted);font-size:11px;border-top:none}
+.li.skipped{opacity:.5}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
@@ -232,7 +236,9 @@ const EXCLUDED=new Set(['Umbuchung','Kreditauszahlung']);
 const NON_CONSUMPTION=new Set(['Schuldentilgung','Sparen & Investieren']);
 // Categories that mean "not really sorted yet" → offered in the "Zuordnen" screen.
 const REVIEW_CATS=new Set(['Sonstiges','Sonstige Einnahme','Überweisung an Personen','Überweisung']);
-const CAT_VERSION=4;   // bump when rules change so stored bookings are re-sorted once
+const CAT_VERSION=4;
+// A booking counts in the analysis unless it is an own transfer / loan payout, was excluded by hand or its category is hidden.
+const counted=t=>!EXCLUDED.has(t.category)&&!t.skip&&!S.hiddenCats[t.category];   // bump when rules change so stored bookings are re-sorted once
 
 // Keyword → category. Matched on word boundaries against payee + purpose + booking text.
 // Longer keywords are tried first so e.g. "amazon prime" wins over "amazon".
@@ -424,7 +430,7 @@ function parseNum(v){
 
 const DE_MONTHS=['Jan','Feb','Mär','Apr','Mai','Jun','Jul','Aug','Sep','Okt','Nov','Dez'];
 function todayISO(){const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
-function fmtDate(iso){const p=String(iso).split('-');return p.length===3?`${p[2]}.${p[1]}.${p[0]}`:esc(iso);}
+function fmtDate(iso){const p=String(iso).split('-');return esc(p.length===3?`${p[2]}.${p[1]}.${p[0]}`:iso);}
 function monthLabel(ym){const [y,m]=ym.split('-');return `${DE_MONTHS[+m-1]} ${y}`;}
 function monthsFromNow(n){const d=new Date();d.setDate(1);d.setMonth(d.getMonth()+n);return `${DE_MONTHS[d.getMonth()]} ${d.getFullYear()}`;}
 function durationText(m){if(m<12)return `${m} ${m===1?'Monat':'Monate'}`;const y=Math.floor(m/12),r=m%12;return `${y} J.${r?` ${r} Mo.`:''}`;}
@@ -433,7 +439,7 @@ function durationText(m){if(m<12)return `${m} ${m===1?'Monat':'Monate'}`;const y
 function freshState(){
   return {v:4,tab:'dashboard',income:0,strategy:'avalanche',debts:[],
     expenses:DEFAULT_EXPENSES.map(e=>({...e,id:uid()})),transactions:[],rules:{},onboarded:false,
-    catBudgets:{},ignoredContracts:{},balance:null};
+    catBudgets:{},ignoredContracts:{},balance:null,planMode:'min',hiddenCats:{},skipRules:{}};
 }
 let S=freshState();
 // UI-only state (never persisted)
@@ -443,14 +449,15 @@ function normalizeDebt(d){
   const balance=Math.max(0,parseNum(d.balance)||0);
   return {id:String(d.id??uid()),name:String(d.name||'Schuld'),balance,orig:Math.max(balance,parseNum(d.orig)||balance),
     apr:Math.max(0,parseNum(d.apr)||0),min:Math.max(0,parseNum(d.min)||0),color:safeColor(d.color),icon:String(d.icon||'💳'),
-    payments:Array.isArray(d.payments)?d.payments:[]};
+    payments:Array.isArray(d.payments)?d.payments.filter(p=>p&&/^\d{4}-\d{2}-\d{2}$/.test(p.date)&&parseNum(p.amount)>0).map(p=>({date:p.date,amount:round2(parseNum(p.amount)),...(parseNum(p.interest)>0?{interest:round2(parseNum(p.interest))}:{})})):[],
+    ...(typeof d.match==='string'?{match:d.match.slice(0,80)}:{})};
 }
 function normalizeTx(t){
   const amount=Math.abs(parseNum(t.amount)||0);
   const type=t.type==='einnahme'?'einnahme':'ausgabe';
   return {id:String(t.id??uid()),date:/^\d{4}-\d{2}-\d{2}$/.test(t.date)?t.date:todayISO(),
     description:String(t.description||'Buchung'),purpose:String(t.purpose||''),category:String(t.category||'Sonstiges'),
-    amount,type,src:t.src==='import'?'import':'manual',btext:String(t.btext||''),bankCat:String(t.bankCat||''),catManual:!!t.catManual};
+    amount,type,src:t.src==='import'?'import':'manual',btext:String(t.btext||''),bankCat:String(t.bankCat||''),catManual:!!t.catManual,skip:!!t.skip,...(t.ik?{ik:String(t.ik)}:{})};
 }
 function hydrate(raw){
   const s=freshState();
@@ -463,6 +470,8 @@ function hydrate(raw){
   s.strategy=raw.strategy==='snowball'?'snowball':'avalanche';
   if(['dashboard','plan','budget','transactions','analytics'].includes(raw.tab))s.tab=raw.tab;
   s.onboarded=!!raw.onboarded;
+  s.planMode=raw.planMode==='budget'?'budget':'min';
+  for(const k of ['hiddenCats','skipRules'])if(raw[k]&&typeof raw[k]==='object')for(const [a,b] of Object.entries(raw[k]))if(b)s[k][a]=1;
   s.catVersion=+raw.catVersion||0;
   if(raw.catBudgets&&typeof raw.catBudgets==='object')for(const [k,v] of Object.entries(raw.catBudgets)){const n=parseNum(v);if(n>0)s.catBudgets[k]=n;}
   if(raw.ignoredContracts&&typeof raw.ignoredContracts==='object')s.ignoredContracts={...raw.ignoredContracts};
@@ -485,12 +494,13 @@ function load(){
         transactions:(p.transactions||[]).map(t=>({...t,src:'import'}))});
       save();
     }
-  }catch(e){console.error('Laden fehlgeschlagen',e);}
+  }catch(e){console.error('Laden fehlgeschlagen',e);try{const raw=localStorage.getItem(STORE_KEY);if(raw)localStorage.setItem('df4_corrupt',raw);}catch{}}
 }
-let saveFailed=false;
+let saveFailed=false,dataRev=0;
 function save(){
+  dataRev++;   // invalidates derived caches (recurring payments)
   try{localStorage.setItem(STORE_KEY,JSON.stringify(S));saveFailed=false;}
-  catch(e){if(!saveFailed)toast('Speichern fehlgeschlagen – Speicher voll? Bitte Backup erstellen.','err');saveFailed=true;}
+  catch(e){saveFailed=true;}
 }
 
 // ── Debt payoff simulation ───────────────────────────────────────────────────
@@ -499,24 +509,30 @@ function save(){
  * monthly budget goes to one target debt (avalanche = highest APR, snowball = lowest balance).
  * Freed-up minimums roll over automatically because the monthly budget stays constant.
  */
-function simulate(debts,budget,strategy,extra=0){
+function simulate(debts,budget,strategy,extra=0,opts={}){
+  const rollover=opts.rollover!==false,trace=opts.trace?[]:null;
   let ds=debts.filter(d=>d.balance>0.005).map(d=>({id:d.id,bal:d.balance,apr:d.apr,min:d.min}));
   const minSum=sum(ds,d=>d.min);
   const pay=budget+extra;
-  const res={months:0,interest:0,payoff:{},first:{},timeline:[sum(ds,d=>d.bal)],feasible:true,reason:'',minSum,pay};
+  const res={months:0,interest:0,payoff:{},first:{},timeline:[sum(ds,d=>d.bal)],feasible:true,reason:'',minSum,pay,trace,stalled:[]};
   if(!ds.length)return res;
+  // Minimum-rate mode: a debt without a rate is never paid off unless extra money is added
+  if(!rollover&&extra<=0&&ds.some(d=>d.min<=0)){res.feasible=false;res.reason='nomin';res.stalled=ds.filter(d=>d.min<=0).map(d=>d.id);return res;}
   if(pay<=0){res.feasible=false;res.reason='budget';return res;}
   if(pay+0.005<minSum){res.feasible=false;res.reason='min';res.shortfall=minSum-pay;}
   const order=()=>[...ds].filter(d=>d.bal>0.005).sort(strategy==='snowball'
     ?(a,b)=>a.bal-b.bal||b.apr-a.apr
     :(a,b)=>b.apr-a.apr||a.bal-b.bal);
   for(let m=1;m<=MAX_SIM_MONTHS;m++){
-    const alloc={};
-    for(const d of ds){if(d.bal>0.005){const i=d.bal*d.apr/1200;d.bal+=i;res.interest+=i;}}
-    let rem=pay;
+    const alloc={},ints={};
+    for(const d of ds){if(d.bal>0.005){const i=d.bal*d.apr/1200;d.bal+=i;res.interest+=i;ints[d.id]=i;}}
+    // rollover=true: fixed monthly budget, freed-up minimums flow to the target debt.
+    // rollover=false: only the contractual minimums of debts that are still open (+ optional extra).
+    let rem=rollover?pay:sum(ds.filter(d=>d.bal>0.005),d=>d.min)+extra;
     for(const d of ds){if(d.bal>0.005&&rem>0){const p=Math.min(d.min,d.bal,rem);d.bal-=p;rem-=p;alloc[d.id]=(alloc[d.id]||0)+p;}}
     for(const d of order()){if(rem<=0.005)break;const p=Math.min(rem,d.bal);d.bal-=p;rem-=p;alloc[d.id]=(alloc[d.id]||0)+p;}
     for(const d of ds){if(d.bal<=0.005&&res.payoff[d.id]==null){d.bal=0;res.payoff[d.id]=m;}}
+    if(trace)trace.push({m,rows:ds.filter(d=>ints[d.id]!=null||alloc[d.id]).map(d=>({id:d.id,pay:alloc[d.id]||0,int:ints[d.id]||0,bal:d.bal<=0.005?0:d.bal}))});
     if(m===1)res.first=alloc;
     const total=sum(ds,d=>d.bal);
     res.timeline.push(total);
@@ -524,18 +540,25 @@ function simulate(debts,budget,strategy,extra=0){
     if(total<=0.005)return res;
   }
   res.feasible=false;if(!res.reason)res.reason='stall';
+  res.stalled=ds.filter(d=>d.bal>0.005).map(d=>d.id);
   return res;
+}
+/** Plan simulation for the selected basis: 'min' = contractual minimum rates only, 'budget' = whole free budget. */
+function simFor(f,extra=0,strategy=S.strategy,opts={}){
+  return f.mode==='min'?simulate(S.debts,f.minSum,strategy,extra,{...opts,rollover:false}):simulate(S.debts,f.budget,strategy,extra,opts);
 }
 
 function figures(){
   const totalDebt=sum(S.debts,d=>d.balance);
   const totalOrig=sum(S.debts,d=>d.orig);
   const totalExp=sum(S.expenses,e=>e.amount);
-  const budget=S.income-totalExp;             // available for all debt payments
+  const budget=S.income-totalExp;             // free money per month (income − fixed costs)
   const minSum=sum(S.debts.filter(d=>d.balance>0),d=>d.min);
-  const extra=budget-minSum;                   // on top of minimums
-  const sim=simulate(S.debts,budget,S.strategy);
-  return {totalDebt,totalOrig,totalExp,budget,minSum,extra,sim};
+  const extra=budget-minSum;                   // room above the minimum rates
+  const mode=S.planMode==='budget'?'budget':'min';
+  const f={totalDebt,totalOrig,totalExp,budget,minSum,extra,mode};
+  f.sim=simFor(f);
+  return f;
 }
 
 // ── CSV import (Sparkasse CSV-CAMT V2 / CSV-MT940 and most German bank exports) ──
@@ -593,8 +616,9 @@ function parseAmount(s){
 
 function parseBankCSV(text){
   text=text.replace(/^﻿/,'');
-  const firstLines=text.split(/\r?\n/).slice(0,20).join('\n');
-  const sep=(firstLines.match(/;/g)||[]).length>=(firstLines.match(/,/g)||[]).length?';':',';
+  const lines0=text.split(/\r?\n/).slice(0,25);
+  const hdrLine=lines0.find(l=>/betrag/i.test(l)&&/(buchungstag|buchungsdatum|datum|valuta|wertstellung)/i.test(l))||lines0.join('\n');
+  const sep=(hdrLine.match(/;/g)||[]).length>=(hdrLine.match(/,/g)||[]).length?';':',';
   const rows=parseCSV(text,sep);
   let hi=-1,heads=[];
   for(let i=0;i<Math.min(rows.length,25);i++){
@@ -633,7 +657,7 @@ function parseBankCSV(text){
     const isIncome=amt>0;
     const description=(payee||btext||purpose||'Buchung').replace(/\s+/g,' ').slice(0,70);
     out.push({id:uid(),date,description,purpose:purpose.slice(0,140),btext:btext.replace(/\s+/g,' ').slice(0,40),bankCat,amount:Math.abs(round2(amt)),
-      type:isIncome?'einnahme':'ausgabe',category:categorize(payee||description,purpose,btext,isIncome,bankCat),src:'import',catManual:false});
+      type:isIncome?'einnahme':'ausgabe',category:categorize(payee||description,purpose,btext,isIncome,bankCat),src:'import',catManual:false,skip:!!S.skipRules[ruleKey(payee||description,isIncome)]});
   }
   if(!out.length)throw new Error('Keine Buchungen gefunden. Ist der gewählte Zeitraum leer?');
   return {txs:out,skipped,hasBankCats:col.cat>=0};
@@ -643,24 +667,30 @@ function parseBankCSV(text){
  *  rows inside one file are kept as separate bookings via an occurrence counter. */
 function mergeImported(txs){
   const key=t=>[t.date,t.type,t.amount.toFixed(2),payeeKey(t.description),payeeKey(t.purpose).slice(0,30)].join('|');
+  const ek=t=>t.ik||key(t);   // original import key survives later edits of date/amount/payee
   const loose=t=>[t.date,t.type,t.amount.toFixed(2)].join('|');
   const firstWord=t=>payeeKey(t.description).split(' ')[0]||'';
   const have={},existing={},byLoose={};
   for(const t of S.transactions)if(t.src==='import'){
-    const k=key(t);have[k]=(have[k]||0)+1;(existing[k]??=[]).push(t);(byLoose[loose(t)]??=[]).push(t);
+    const k=ek(t);have[k]=(have[k]||0)+1;(existing[k]??=[]).push(t);(byLoose[loose(t)]??=[]).push(t);
   }
   const used=new Set();
   const fill=(e,t)=>{used.add(e);if(!e.btext)e.btext=t.btext;if(t.bankCat)e.bankCat=t.bankCat;};   // details older imports lacked
-  const seen={};const add=[];
+  // Pass 1: exact matches for every row. Pass 2: only the leftovers are compared loosely, so the
+  // result no longer depends on the order of the rows in the file.
+  const seen={},left=[];
   for(const t of txs){
     const k=key(t);seen[k]=(seen[k]||0)+1;
-    if(seen[k]<=(have[k]||0)){fill(existing[k][seen[k]-1],t);continue;}
-    // Same booking from a different export format (CAMT vs. "mit Kategorien") may spell payee or
-    // reference differently: match on date + amount + type + first word of the payee.
+    if(seen[k]<=(have[k]||0))fill(existing[k][seen[k]-1],t);else left.push(t);
+  }
+  const add=[];
+  for(const t of left){
+    // Same booking exported in another format (CAMT vs. "mit Kategorien") may spell payee/reference differently:
+    // match on date + amount + type + first word of the payee.
     const fw=firstWord(t);
-    const twin=(byLoose[loose(t)]||[]).find(e=>!used.has(e)&&(firstWord(e)===fw||!fw||!firstWord(e)||payeeKey(e.description).includes(fw)||payeeKey(t.description).includes(firstWord(e))));
-    if(twin&&key(twin)!==k){fill(twin,t);continue;}
-    add.push(t);
+    const twin=(byLoose[loose(t)]||[]).find(e=>!used.has(e)&&(!fw||!firstWord(e)||firstWord(e)===fw||payeeKey(e.description).includes(fw)||payeeKey(t.description).includes(firstWord(e))));
+    if(twin){fill(twin,t);continue;}
+    t.ik=key(t);add.push(t);
   }
   S.transactions=[...add,...S.transactions];
   sortTx(S.transactions);
@@ -691,12 +721,16 @@ async function importFile(file){
 
 // ── Analytics ────────────────────────────────────────────────────────────────
 function monthsBack(ym,n){const [y,m]=ym.split('-').map(Number);const d=new Date(y,m-1-n,1);return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;}
+function rangeTxs(range){
+  const all=S.transactions;
+  if(!all.length||range==='all')return all;
+  const from=monthsBack(all[0].date.slice(0,7),+range-1);
+  return all.filter(t=>t.date.slice(0,7)>=from);
+}
 function buildAnalytics(range){
-  let txs=S.transactions;
-  if(!txs.length)return null;
-  const lastMonth=txs[0].date.slice(0,7);
-  if(range!=='all'){const from=monthsBack(lastMonth,+range-1);txs=txs.filter(t=>t.date.slice(0,7)>=from);}
-  const real=txs.filter(t=>!EXCLUDED.has(t.category));
+  if(!S.transactions.length)return null;
+  const txs=rangeTxs(range);
+  const real=txs.filter(counted);
   const out=real.filter(t=>t.type==='ausgabe');
   const consum=out.filter(t=>!NON_CONSUMPTION.has(t.category));
   const debtPay=out.filter(t=>t.category==='Schuldentilgung');
@@ -720,11 +754,14 @@ function buildAnalytics(range){
   const totalDebtPay=sum(debtPay,t=>t.amount);
   const totalSave=sum(savings,t=>t.amount);
   const avgOut=totalOut/nMonths, avgIn=totalIn/nMonths;
-  const unsorted=txs.filter(t=>REVIEW_CATS.has(t.category)&&!t.catManual);
+  const skipped=txs.filter(t=>!EXCLUDED.has(t.category)&&(t.skip||S.hiddenCats[t.category]));
+  const incMap={};for(const t of inc){const c=(incMap[t.category]??={name:t.category,total:0,count:0});c.total+=t.amount;c.count++;}
+  const incCats=Object.values(incMap).sort((x,y)=>y.total-x.total);
+  const unsorted=txs.filter(t=>counted(t)&&REVIEW_CATS.has(t.category)&&!t.catManual);
   return {cats,months,totalOut,totalIn,totalDebtPay,totalSave,avgOut,avgIn,nMonths,txCount:txs.length,
     unsortedOut:sum(unsorted.filter(t=>t.type==='ausgabe'),t=>t.amount),unsortedIn:sum(unsorted.filter(t=>t.type==='einnahme'),t=>t.amount),
     unsortedPayees:new Set(unsorted.map(t=>payeeKey(t.description))).size,
-    excludedTotal:sum(txs.filter(t=>EXCLUDED.has(t.category)),t=>t.amount),
+    excludedTotal:sum(txs.filter(t=>EXCLUDED.has(t.category)),t=>t.amount),skippedN:skipped.length,skippedTotal:sum(skipped,t=>t.amount),incCats,
     from:txs[txs.length-1].date,to:txs[0].date};
 }
 function buildInsights(a,f){
@@ -737,7 +774,7 @@ function buildInsights(a,f){
   const gastro=a.cats.filter(c=>c.name==='Restaurant'||c.name==='Lieferservice');
   const gastroM=sum(gastro,c=>c.total)/a.nMonths;
   if(gastroM>150){
-    const save=gastroM/2, sim2=simulate(S.debts,f.budget,S.strategy,save);
+    const save=gastroM/2, sim2=simFor(f,save);
     const gain=f.sim.feasible&&sim2.feasible?f.sim.months-sim2.months:0;
     ins.push({type:'warn',ico:'🍔',title:'Hohe Gastro-Ausgaben',
       body:`Ø ${fmt(gastroM)} pro Monat für Restaurants & Lieferdienste. Halbiert wären das ${fmt(save)} mehr für die Tilgung${gain>0?` – ${gain} ${gain===1?'Monat':'Monate'} früher schuldenfrei`:''}.`});
@@ -793,7 +830,7 @@ const NOT_CONTRACT=new Set(['Umbuchung','Kreditauszahlung','Bargeld']);
 let recurringCache={key:'',out:{}};
 /** Recurring series per direction ('ausgabe' = contracts & subscriptions, 'einnahme' = salary etc.). */
 function detectRecurring(type){
-  const ck=S.transactions.length+'|'+(S.transactions[0]?.id||'')+'|'+Object.keys(S.rules).length+'|'+Object.keys(S.ignoredContracts).length;
+  const ck=dataRev+'|'+S.transactions.length;
   if(recurringCache.key!==ck)recurringCache={key:ck,out:{}};
   if(recurringCache.out[type])return recurringCache.out[type];
   const end=S.transactions[0]?.date;const groups={};
@@ -828,7 +865,7 @@ function forecast(){
   const today=todayISO(),M=today.slice(0,7),end=monthEnd(M);
   const latest=S.transactions[0].date;
   if(dayNum(today)-dayNum(latest)>10)return {stale:true,latest};
-  const inM=S.transactions.filter(t=>t.date.startsWith(M)&&!EXCLUDED.has(t.category));
+  const inM=S.transactions.filter(t=>t.date.startsWith(M)&&counted(t));
   const received=sum(inM.filter(t=>t.type==='einnahme'),t=>t.amount);
   const spent=sum(inM.filter(t=>t.type==='ausgabe'),t=>t.amount);
   // Series not yet booked this month but due before month end
@@ -838,9 +875,15 @@ function forecast(){
   // Everyday spending not covered by contracts: daily average of the last 3 full months
   const from=monthsBack(M,3)+'-01',to=monthsBack(M,1);
   const contractIds=new Set(detectRecurring('ausgabe').flatMap(c=>[...c.ids]));
-  const varTx=S.transactions.filter(t=>t.type==='ausgabe'&&t.date>=from&&t.date.slice(0,7)<=to&&!EXCLUDED.has(t.category)&&!NON_CONSUMPTION.has(t.category)&&!contractIds.has(t.id));
-  const daysBase=Math.max(1,dayNum(monthEnd(to))-dayNum(from)+1);
-  const daily=sum(varTx,t=>t.amount)/daysBase;
+  const varTx=S.transactions.filter(t=>t.type==='ausgabe'&&t.date>=from&&t.date.slice(0,7)<=to&&counted(t)&&!NON_CONSUMPTION.has(t.category)&&!contractIds.has(t.id));
+  const oldest=S.transactions[S.transactions.length-1].date;
+  const daysBase=dayNum(monthEnd(to))-dayNum(oldest>from?oldest:from)+1;
+  let daily;
+  if(daysBase>=20)daily=sum(varTx,t=>t.amount)/daysBase;
+  else{   // hardly any history before this month → use this month so far
+    const cur=S.transactions.filter(t=>t.type==='ausgabe'&&t.date.startsWith(M)&&counted(t)&&!NON_CONSUMPTION.has(t.category)&&!contractIds.has(t.id));
+    daily=sum(cur,t=>t.amount)/Math.max(1,dayNum(latest)-dayNum(M+'-01')+1);
+  }
   const startRest=Math.max(dayNum(today),dayNum(latest));
   const restDays=Math.max(0,dayNum(end)-startRest);
   const variable=daily*restDays;
@@ -864,7 +907,7 @@ function catStats(){
   const M=budgetMonth();const from=monthsBack(M,3);
   const stats={};
   for(const t of S.transactions){
-    if(t.type!=='ausgabe'||EXCLUDED.has(t.category)||NON_CONSUMPTION.has(t.category))continue;
+    if(t.type!=='ausgabe'||!counted(t)||NON_CONSUMPTION.has(t.category))continue;
     const m=t.date.slice(0,7);const c=(stats[t.category]??={name:t.category,now:0,prev:0});
     if(m===M)c.now+=t.amount;else if(m>=from&&m<M)c.prev+=t.amount;
   }
@@ -1053,6 +1096,7 @@ function render(){
   }
   $('root').innerHTML=`
     ${renderHeader(f)}
+    ${saveFailed?'<div class="alert r" style="margin:0 14px 10px">⚠️ Speichern fehlgeschlagen – der Speicher ist voll. Bitte erstelle jetzt ein Backup (⚙️ → Sichern).</div>':''}
     <main class="content fade">${body}</main>
     ${S.tab==='transactions'?'<button class="fab" data-act="addTx" aria-label="Buchung hinzufügen">＋</button>':''}
     ${S.tab==='dashboard'&&S.debts.length?'<button class="fab" data-act="addDebt" aria-label="Schuld hinzufügen">＋</button>':''}
@@ -1087,6 +1131,13 @@ function renderHeader(f){
 
 function planWarning(f){
   if(!S.debts.some(d=>d.balance>0))return '';
+  const names=ids=>S.debts.filter(d=>ids.includes(d.id)).map(d=>esc(d.name)).join(', ');
+  if(f.mode==='min'){
+    if(f.sim.reason==='nomin')return `<div class="alert a">Für <b>${names(f.sim.stalled)}</b> ist keine Mindestrate hinterlegt. Trage die monatliche Rate bei der Schuld ein („Bearbeiten“) – oder wechsle im Plan auf „Freies Budget“.</div>`;
+    if(f.sim.reason==='stall')return `<div class="alert r">Die Mindestrate von <b>${names(f.sim.stalled)}</b> deckt die Zinsen nicht – die Schuld würde nie getilgt. Erhöhe die Rate oder zahle zusätzlich.</div>`;
+    if(S.income>0&&f.budget+0.5<f.minSum)return `<div class="alert r">Dein freies Budget (${fmt(f.budget)}) liegt unter deinen Mindestraten (${fmt(f.minSum)}). Es fehlen ${fmt(f.minSum-f.budget)} pro Monat – prüfe Einkommen und Fixkosten im Budget.</div>`;
+    return '';
+  }
   if(S.income<=0)return `<div class="alert a">Trage dein monatliches Nettoeinkommen im <button class="chipbtn" data-act="tab" data-id="budget">Budget</button> ein, damit der Tilgungsplan berechnet werden kann.</div>`;
   if(f.sim.reason==='budget')return `<div class="alert r">Deine Fixkosten (${fmt(f.totalExp)}) sind höher als dein Einkommen (${fmt(S.income)}). Es bleibt nichts für die Tilgung.</div>`;
   if(f.sim.reason==='min')return `<div class="alert r">Dein Budget für Schulden (${fmt(f.budget)}) reicht nicht für die Mindestraten (${fmt(f.minSum)}). Es fehlen ${fmt(f.sim.shortfall)} pro Monat.</div>`;
@@ -1131,11 +1182,11 @@ function renderDash(f){
     ${planWarning(f)}
     <div class="row2">
       <div class="scard"><div class="scard-lbl">Für Schulden / Monat</div><div class="scard-val num ${f.budget>=0?'pos':'neg'}">${fmt(f.budget)}</div><div class="scard-hint">Einkommen − Fixkosten</div></div>
-      <div class="scard"><div class="scard-lbl">Davon Extra-Tilgung</div><div class="scard-val num ${f.extra>=0?'pos':'neg'}">${fmt(f.extra)}</div><div class="scard-hint">über Mindestraten</div></div>
+      <div class="scard"><div class="scard-lbl">${f.mode==='min'?'Spielraum / Monat':'Davon Extra-Tilgung'}</div><div class="scard-val num ${f.extra>=0?'pos':'neg'}">${fmt(f.extra)}</div><div class="scard-hint">${f.mode==='min'?'Budget − Mindestraten':'über Mindestraten'}</div></div>
     </div>
     ${f.sim.feasible&&f.sim.months?`<div class="row2">
       <div class="scard"><div class="scard-lbl">Schuldenfrei in</div><div class="scard-val num">${durationText(f.sim.months)}</div><div class="scard-hint">${monthsFromNow(f.sim.months)}</div></div>
-      <div class="scard"><div class="scard-lbl">Zinsen bis dahin</div><div class="scard-val num warnc">${fmt(f.sim.interest)}</div><div class="scard-hint">${S.strategy==='avalanche'?'Lawine (höchste Zinsen zuerst)':'Schneeball (kleinste zuerst)'}</div></div>
+      <div class="scard"><div class="scard-lbl">Zinsen bis dahin</div><div class="scard-val num warnc">${fmt(f.sim.interest)}</div><div class="scard-hint">${f.mode==='min'?'bei Mindestrate':S.strategy==='avalanche'?'Lawine (höchste Zinsen zuerst)':'Schneeball (kleinste zuerst)'}</div></div>
     </div>`:''}
     ${forecastCard()}
     ${budgetMini()}
@@ -1165,7 +1216,7 @@ function forecastCard(){
     ${fc.out.length?row('Noch fällig: '+names(fc.out),'−'+fmt(fc.pendingOut),'neg'):''}
     ${row(`Alltag (Ø ${fmt(fc.daily)}/Tag)`,'−'+fmt(fc.variable),'neg')}
     <div class="bi total"><label for="bal">Kontostand heute <span class="note">(optional)</span></label>
-      <div class="aedit"><input id="bal" class="einput" inputmode="decimal" placeholder="z. B. 850" value="${S.balance&&!balOld?esc(fmtNum(S.balance.amount)):''}" data-change="balance" aria-label="Kontostand heute"/><span class="esign">€</span></div></div>
+      <div class="aedit"><input id="bal" class="einput" inputmode="text" placeholder="z. B. 850 oder -120" value="${S.balance&&!balOld?esc(fmtNum(S.balance.amount)):''}" data-change="balance" aria-label="Kontostand heute"/><span class="esign">€</span></div></div>
     ${fc.endBalance!=null?'':`<div class="note">${balOld?'Kontostand ist älter als 3 Tage – bitte aktualisieren. ':''}Mit deinem heutigen Kontostand zeigt die App, wie viel am Monatsende auf dem Konto ist.</div>`}
   </div>`;
 }
@@ -1201,7 +1252,7 @@ function contractsSection(){
         <div class="li-s">${c.cadence.n} · ${esc(c.category)} · nächste ≈ ${fmtDate(c.next)}</div></div>
       <div style="text-align:right"><div class="li-amt num">${c.variable?'≈ ':''}${fmt2(c.amount)}</div>${c.cadence.d>40?`<div class="li-s num">${fmt(c.monthly)}/Mo.</div>`:''}</div>
       <div style="display:flex;flex-direction:column;gap:4px;margin-left:4px">
-        ${linked.has(c.id)?'<span class="chip" title="Im Fixkosten-Budget">✓</span>':`<button class="chipbtn" style="padding:3px 9px" data-act="contractToBudget" data-id="${esc(c.id)}" aria-label="${esc(c.name)} zu Fixkosten">＋</button>`}
+        ${linked.has(c.id)?'<span class="chip" title="Im Fixkosten-Budget">✓</span>':c.category==='Schuldentilgung'?'':`<button class="chipbtn" style="padding:3px 9px" data-act="contractToBudget" data-id="${esc(c.id)}" aria-label="${esc(c.name)} zu Fixkosten">＋</button>`}
         <button class="chipbtn" style="padding:3px 9px" data-act="ignoreContract" data-id="${esc(c.id)}" aria-label="${esc(c.name)} ausblenden">✕</button>
       </div></div>`).join('')}
     ${act.length>8?`<button class="btn-g" data-act="toggleContracts">${U.showAllContracts?'Weniger anzeigen':`Alle ${act.length} anzeigen`}</button>`:''}
@@ -1223,63 +1274,130 @@ function catBudgetSection(){
     </div>`).join('')}`;
 }
 
+function monthShort(n){const d=new Date();d.setDate(1);d.setMonth(d.getMonth()+n);return `${DE_MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`;}
+const firstWord=n=>String(n||'').toLowerCase().split(/[^a-zäöüß0-9]+/).find(w=>w.length>=3)||'';
+const debtTokens=d=>(d.match!=null?d.match:firstWord(d.name)).split(',').map(x=>x.trim().toLowerCase()).filter(x=>x.length>=3);
+/** All payments for a debt: manually recorded ones plus matching outgoing bank bookings (read-only). */
+function debtPayments(d){
+  const res=debtTokens(d).map(wordRe);
+  const bank=res.length?S.transactions.filter(t=>t.type==='ausgabe'&&t.src==='import'&&res.some(re=>re.test((t.description+' '+t.purpose).toLowerCase())))
+    .map(t=>({date:t.date,amount:t.amount,src:'bank'})):[];
+  const used=new Set(),manual=[];
+  for(const p of d.payments){   // a manual entry that is also in the bank data is shown once
+    const b=bank.find(x=>!used.has(x)&&Math.abs(x.amount-p.amount)<0.015&&Math.abs(dayNum(x.date)-dayNum(p.date))<=5);
+    if(b){used.add(b);if(p.interest)b.interest=p.interest;}else manual.push({...p,src:'manual'});
+  }
+  return [...bank,...manual].sort((a,b)=>b.date.localeCompare(a.date));
+}
+function ledgerCard(d){
+  const list=debtPayments(d),total=sum(list,p=>p.amount),rows=U.showAllPay?list:list.slice(0,10),tk=debtTokens(d);
+  return `<div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><b>Bisher gezahlt</b><span class="num pos">${fmt2(total)}</span></div>
+    <div class="note" style="margin:2px 0 10px">${list.length} ${list.length===1?'Zahlung':'Zahlungen'} · Mindestrate laut Vertrag ${fmt2(d.min)}/Mo.</div>
+    ${rows.length?rows.map(p=>`<div class="bi" style="padding:7px 0;border-top:1px solid var(--border)"><span>${fmtDate(p.date)} <span class="chip" style="padding:1px 8px;font-size:11px">${p.src==='bank'?'Kontoauszug':'Manuell'}</span>${p.interest?`<span class="note"> · davon Zinsen ${fmt2(p.interest)}</span>`:''}</span><span class="num" style="color:var(--text)">${fmt2(p.amount)}</span></div>`).join('')
+      :`<div class="note">Noch keine Zahlungen. Importiere deinen Kontoauszug – Buchungen mit ${tk.length?tk.map(t=>`„${esc(t)}“`).join(' oder '):'passenden Begriffen'} im Empfänger oder Verwendungszweck werden automatisch erkannt – oder erfasse eine Zahlung manuell.</div>`}
+    ${list.length>10?`<button class="btn-g" style="margin-top:8px" data-act="toggleAllPay">${U.showAllPay?'Weniger anzeigen':`Alle ${list.length} anzeigen`}</button>`:''}
+    <div class="btn-row"><button class="btn-g" data-act="pay" data-id="${esc(d.id)}">＋ Zahlung erfassen</button><button class="btn-g" data-act="editDebt" data-id="${esc(d.id)}">Erkennung ändern</button></div>
+    <div class="note" style="margin-top:8px">Zahlungen aus dem Kontoauszug werden nur angezeigt und ändern den Restbetrag nicht. Manuell erfasste Zahlungen verringern ihn.</div>
+  </div>`;
+}
+function scheduleCard(d,f,simS){
+  const rows=(simS.trace||[]).map(t=>({m:t.m,r:t.rows.find(x=>x.id===d.id)})).filter(x=>x.r);
+  if(!rows.length)return '';
+  const shown=U.showAllSched?rows:rows.slice(0,12);
+  const sInt=sum(rows,x=>x.r.int),sPay=sum(rows,x=>x.r.pay),first=rows[0].r,last=rows[rows.length-1].r;
+  return `<div class="card">
+    <b>Tilgungsplan · ${f.mode==='min'?'Mindestrate':'Freies Budget'}${U.whatIf>0?` + ${fmt(U.whatIf)} Extra`:''}</b>
+    <div class="note" style="margin:2px 0 10px">Rate ${fmt2(first.pay)}/Mo.${Math.abs(last.pay-first.pay)>0.5?` · letzte Rate ${fmt2(last.pay)}`:''} · ${rows.length} Monate (bis ${monthsFromNow(rows[rows.length-1].m)}) · Zinsen gesamt ${fmt(sInt)}</div>
+    <div class="sch h"><span>Monat</span><span>Rate</span><span>Zinsen</span><span>Tilgung</span><span>Rest</span></div>
+    ${shown.map(x=>`<div class="sch num"><span>${monthShort(x.m)}</span><span>${fmt(x.r.pay)}</span><span>${fmt(x.r.int)}</span><span>${fmt(x.r.pay-x.r.int)}</span><span>${fmt(x.r.bal)}</span></div>`).join('')}
+    ${rows.length>12?`<button class="btn-g" style="margin-top:8px" data-act="toggleSched">${U.showAllSched?'Weniger anzeigen':`Alle ${rows.length} Monate anzeigen`}</button>`:''}
+    <div class="sch num" style="font-weight:700;color:var(--text)"><span>Σ</span><span>${fmt(sPay)}</span><span>${fmt(sInt)}</span><span>${fmt(sPay-sInt)}</span><span></span></div>
+  </div>`;
+}
 function renderPlan(f){
   const active=S.debts.filter(d=>d.balance>0);
   if(!active.length)return `<div class="empty"><div class="empty-ico">${S.debts.length?'🎉':'🎯'}</div><div class="empty-t">${S.debts.length?'Alle Schulden getilgt!':'Noch kein Plan'}</div><div class="empty-s">${S.debts.length?'Glückwunsch – du bist schuldenfrei.':'Füge in der Übersicht deine Schulden hinzu.'}</div></div>`;
-  const warn=planWarning(f);
-  const other=S.strategy==='avalanche'?'snowball':'avalanche';
-  const simO=simulate(S.debts,f.budget,other);
-  const simW=U.whatIf>0?simulate(S.debts,f.budget,S.strategy,U.whatIf):null;
-  const phases=[...active].sort((a,b)=>(f.sim.payoff[a.id]??1e9)-(f.sim.payoff[b.id]??1e9));
+  const multi=active.length>1,minMode=f.mode==='min',rate=minMode?f.minSum:f.budget;
+  const simW=U.whatIf>0?simFor(f,U.whatIf):null;
+  const simM=minMode?f.sim:simulate(S.debts,f.minSum,S.strategy,0,{rollover:false});
+  const simB=minMode?simulate(S.debts,f.budget,S.strategy):f.sim;
+  const showCmp=S.income>0&&simM.feasible&&simB.feasible&&f.budget>f.minSum+1&&simM.months>simB.months;
   let cmp='';
-  if(f.sim.feasible&&simO.feasible){
-    const di=simO.interest-f.sim.interest, dm=simO.months-f.sim.months;
-    const name={avalanche:'Lawine',snowball:'Schneeball'};
-    cmp=Math.abs(di)<1&&dm===0?`Beide Methoden kommen bei dir aufs gleiche Ergebnis.`
-      :di>=0?`${name[S.strategy]} spart dir ${fmt(di)} Zinsen${dm>0?` und ${dm} ${dm===1?'Monat':'Monate'}`:''} gegenüber ${name[other]}.`
-      :`${name[other]} wäre ${fmt(-di)} günstiger${dm<0?` und ${-dm} Mo. schneller`:''} – ${name[S.strategy]} gibt dir dafür früher Erfolgserlebnisse.`;
+  if(multi&&f.sim.feasible){
+    const other=S.strategy==='avalanche'?'snowball':'avalanche',simO=simFor(f,0,other);
+    if(simO.feasible){
+      const di=simO.interest-f.sim.interest,dm=simO.months-f.sim.months,name={avalanche:'Lawine',snowball:'Schneeball'};
+      cmp=Math.abs(di)<1&&dm===0?'Beide Methoden kommen bei dir aufs gleiche Ergebnis.'
+        :di>=0?`${name[S.strategy]} spart dir ${fmt(di)} Zinsen${dm>0?` und ${dm} ${dm===1?'Monat':'Monate'}`:''} gegenüber ${name[other]}.`
+        :`${name[other]} wäre ${fmt(-di)} günstiger – ${name[S.strategy]} gibt dir dafür früher Erfolgserlebnisse.`;
+    }
   }
+  const phases=[...active].sort((a,b)=>(f.sim.payoff[a.id]??1e9)-(f.sim.payoff[b.id]??1e9));
+  const pick=active.find(d=>d.id===U.planDebt)||active[0];
+  const simS=f.sim.feasible?simFor(f,simW&&simW.feasible?U.whatIf:0,S.strategy,{trace:true}):null;
   return `
-    ${warn}
-    <div class="seg" role="group" aria-label="Tilgungsmethode">
+    ${planWarning(f)}
+    <div class="seg" role="group" aria-label="Berechnungsgrundlage">
+      <button class="${minMode?'on':''}" data-act="planMode" data-id="min">Mindestrate</button>
+      <button class="${!minMode?'on':''}" data-act="planMode" data-id="budget">Freies Budget</button>
+    </div>
+    <div class="note" style="margin:-4px 4px 12px">${minMode
+      ?`Berechnet mit deinen <b>Raten laut Vertrag</b>: ${fmt(f.minSum)}/Monat${active.length>1?` (${active.map(d=>`${esc(d.name)} ${fmt(d.min)}`).join(' + ')})`:''}. Frei werdende Raten werden nicht umgeleitet.`
+      :`Berechnet mit deinem <b>gesamten freien Budget</b>: ${fmt(f.budget)}/Monat (Einkommen − Fixkosten). Das ist mehr als die Mindestrate und tilgt schneller.`}</div>
+    ${multi?`<div class="seg" role="group" aria-label="Tilgungsmethode">
       <button class="${S.strategy==='avalanche'?'on':''}" data-act="strategy" data-id="avalanche">🏔️ Lawine</button>
       <button class="${S.strategy==='snowball'?'on':''}" data-act="strategy" data-id="snowball">⛄ Schneeball</button>
     </div>
-    <div class="note" style="margin:-4px 4px 12px">${S.strategy==='avalanche'?'Höchster Zinssatz zuerst – mathematisch am günstigsten.':'Kleinster Betrag zuerst – schnelle Erfolge, oft leichter durchzuhalten.'} ${cmp}</div>
+    <div class="note" style="margin:-4px 4px 12px">${S.strategy==='avalanche'?'Zusätzliches Geld geht zuerst an den höchsten Zinssatz.':'Zusätzliches Geld geht zuerst an die kleinste Schuld.'} ${cmp}</div>`:''}
     ${f.sim.feasible?`
     <div class="plan-hero">
       <div class="hdr-lbl">Schuldenfrei in</div>
       <div class="ph-num num">${f.sim.months}<span style="font-size:18px;font-weight:400"> Monaten</span></div>
       <div class="mut" style="font-size:14px">${monthsFromNow(f.sim.months)} · Zinsen gesamt ${fmt(f.sim.interest)}</div>
+      <div class="note" style="margin-top:6px">bei ${fmt(rate)} pro Monat</div>
     </div>
     <div class="card">
       <div style="font-weight:700;margin-bottom:2px">Restschuld im Zeitverlauf</div>
       <div class="note" style="margin-bottom:8px">${simW?'<span class="pos">— mit Extra</span> · <span style="color:#9a9ab4">- - aktuell</span>':'Gesamte Restschuld bis zur Schuldenfreiheit'}</div>
       ${timelineSVG(simW&&simW.feasible?[{data:f.sim.timeline,color:'#9a9ab4',dash:true},{data:simW.timeline,color:'#00e5a0'}]:[{data:f.sim.timeline,color:'#00e5a0'}])}
     </div>`:''}
+    ${showCmp?`<div class="card"><b>Mindestrate vs. freies Budget</b>
+      <div class="bi"><span>Mindestrate (${fmt(f.minSum)}/Mo.)</span><span class="num">${simM.months} Mo. · ${fmt(simM.interest)} Zinsen</span></div>
+      <div class="bi"><span>Freies Budget (${fmt(f.budget)}/Mo.)</span><span class="num">${simB.months} Mo. · ${fmt(simB.interest)} Zinsen</span></div>
+      <div class="note" style="margin-top:6px">Mit dem ganzen freien Budget wärst du <b class="pos">${simM.months-simB.months} Monate früher</b> schuldenfrei und sparst <b class="pos">${fmt(simM.interest-simB.interest)}</b> Zinsen.</div></div>`:''}
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:baseline"><b>Was wäre, wenn…</b><span class="num pos" id="wi-val">+${fmt(U.whatIf)}/Mo.</span></div>
       <label for="wi" class="sr">Zusätzliche monatliche Tilgung</label>
       <input id="wi" type="range" min="0" max="1000" step="25" value="${U.whatIf}" data-input="whatIf"/>
       <div class="note" id="wi-res">${whatIfText(f,simW)}</div>
     </div>
-    <div class="stitle"><span>Reihenfolge</span></div>
+    ${multi?`<div class="stitle"><span>Reihenfolge</span></div>
     ${phases.map((d,i)=>{const m=f.sim.payoff[d.id];return `
       <div class="phase" style="border-left-color:${safeColor(d.color)}">
         <div style="font-weight:700;color:${safeColor(d.color)}">${i+1}. ${esc(d.icon)} ${esc(d.name)}</div>
-        <div class="note" style="margin-top:3px">${fmt(d.balance)} · ${fmtNum(d.apr)} % Zinsen</div>
+        <div class="note" style="margin-top:3px">${fmt(d.balance)} · ${fmtNum(d.apr)} % Zinsen · Rate ${fmt(d.min)}</div>
         <div class="phase-chips">
           ${f.sim.feasible&&m?`<span class="chip">✓ getilgt ${monthsFromNow(m)}</span><span class="chip">⏱ ${durationText(m)}</span>`:'<span class="chip">kein Termin absehbar</span>'}
-          ${f.sim.first[d.id]?`<span class="chip">💰 jetzt ${fmt(f.sim.first[d.id])}/Mo.</span>`:''}
         </div>
-      </div>`;}).join('')}
+      </div>`;}).join('')}`:''}
+    <div class="stitle"><span>${multi?'Details je Schuld':`Details · ${esc(pick.name)}`}</span></div>
+    ${multi?`<div class="chips" role="group" aria-label="Schuld wählen">${active.map(d=>`<button class="chipbtn ${d.id===pick.id?'on':''}" data-act="planDebt" data-id="${esc(d.id)}">${esc(d.icon)} ${esc(d.name)}</button>`).join('')}</div>`:''}
+    ${ledgerCard(pick)}
+    ${simS?scheduleCard(pick,f,simS):''}
     <div class="stitle"><span>Tipps zum Beschleunigen</span></div>
-    ${[['📱','Handyvertrag prüfen','Prepaid/Discounter-Tarife kosten oft 10–15 € statt 40–50 €.'],
-       ['🔁','Umschulden','Kreditkartenschulden zu ~20 % in einen Ratenkredit mit niedrigerem Zins umschulden kann viel Zinsen sparen.'],
+    ${[['🔁','Sondertilgung nutzen','Viele Ratenkredite erlauben kostenlose Sondertilgungen – jeder Euro spart Zinsen.'],
+       ['📱','Handyvertrag prüfen','Prepaid/Discounter-Tarife kosten oft 10–15 € statt 40–50 €.'],
        ['🍽️','Meal-Prep','Vorkochen statt Lieferdienst spart schnell 50–100 €/Monat.'],
        ['🎁','Sonderzahlungen','Steuererstattung, Urlaubs-/Weihnachtsgeld direkt auf die teuerste Schuld.']]
       .map(([i,t,m])=>`<div class="insight info"><span class="insight-ico">${i}</span><div><div class="insight-t">${t}</div><div class="insight-b">${m}</div></div></div>`).join('')}
   `;
+}
+/** Interest part of a payment: one month of interest on the balance, scaled by the time since the last recorded payment. */
+function payInterest(d,date){
+  const last=d.payments.length?d.payments.map(p=>p.date).sort().pop():null;
+  const days=last?Math.max(0,dayNum(date)-dayNum(last)):30.44;
+  return round2(d.balance*d.apr/1200*Math.min(2,Math.max(0.25,days/30.44)));
 }
 function whatIfText(f,simW){
   if(!U.whatIf)return 'Schiebe den Regler, um zu sehen, was zusätzliche Tilgung bringt.';
@@ -1313,9 +1431,9 @@ function renderBudget(f){
 }
 
 function txRow(t){
-  return `<button class="li" data-act="editTx" data-id="${esc(t.id)}">
+  return `<button class="li${t.skip||S.hiddenCats[t.category]?' skipped':''}" data-act="editTx" data-id="${esc(t.id)}">
     <span class="li-dot" style="background:${catColor(t.category)}"></span>
-    <div class="li-main"><div class="li-t">${esc(t.description)}</div><div class="li-s">${fmtDate(t.date)} · ${esc(t.category)}</div></div>
+    <div class="li-main"><div class="li-t">${esc(t.description)}</div><div class="li-s">${fmtDate(t.date)} · ${esc(t.category)}${t.skip?' · 🚫 nicht in Auswertung':''}</div></div>
     <div class="li-amt num ${t.type==='ausgabe'?'neg':'pos'}">${t.type==='ausgabe'?'−':'+'}${fmt2(t.amount)}</div>
   </button>`;
 }
@@ -1397,6 +1515,7 @@ function renderAnalytics(f){
       🏷️ <b>${a.unsortedPayees} Empfänger</b> noch nicht eindeutig zugeordnet (${[a.unsortedOut?fmt(a.unsortedOut)+' Ausgaben':'',a.unsortedIn?fmt(a.unsortedIn)+' Einnahmen':''].filter(Boolean).join(', ')}). Solange z. B. Umbuchungen zwischen eigenen Konten nicht markiert sind, stimmen die Durchschnitte nicht.
       <span style="text-decoration:underline;font-weight:700">Jetzt zuordnen →</span></button>`:''}
     ${a.excludedTotal?`<div class="note" style="margin:-2px 4px 10px">Nicht mitgezählt: ${fmt(a.excludedTotal)} Umbuchungen zwischen eigenen Konten und Kreditauszahlungen.</div>`:''}
+    ${a.incCats.length?`<div class="card"><b>Einnahmen</b><div class="note" style="margin-bottom:6px">Tippen → Buchungen ansehen und abwählen</div>${a.incCats.map(c=>`<button class="bi" style="width:100%;background:none;border:none;text-align:left;cursor:pointer" data-act="catTx" data-id="${esc(c.name)}" data-ty="einnahme"><span><span class="legend-dot" style="display:inline-block;background:${catColor(c.name)};margin-right:6px"></span>${esc(c.name)} <span class="mut">(${c.count}×)</span></span><span class="num pos">${fmt(c.total)}</span></button>`).join('')}</div>`:''}
     <div class="card">
       <b>Monatsverlauf</b><div class="note" style="margin-bottom:10px">Einnahmen vs. Ausgaben · Monat antippen für Details</div>
       ${cashflowSVG(a.months)}
@@ -1411,18 +1530,34 @@ function renderAnalytics(f){
     </div>
     ${insights.length?`<div class="stitle"><span>Erkenntnisse</span></div>${insights.map(i=>`<div class="insight ${i.type}"><span class="insight-ico">${i.ico}</span><div><div class="insight-t">${esc(i.title)}</div><div class="insight-b">${esc(i.body)}</div></div></div>`).join('')}`:''}
     <div class="card">
-      <b>Top-Kategorien</b><div class="note" style="margin-bottom:12px">Tippen zeigt die Buchungen · Kategorie einer Buchung änderst du per Tippen in „Buchungen“</div>
-      ${a.cats.slice(0,10).map(c=>`<button class="bar-item" style="display:block;width:100%;background:none;border:none;text-align:left" data-act="showCat" data-id="${esc(c.name)}">
+      <b>Top-Kategorien</b><div class="note" style="margin-bottom:12px">Tippen → Buchungen ansehen und einzelne abwählen, die nicht in die Auswertung gehören</div>
+      ${a.cats.slice(0,14).map(c=>`<button class="bar-item" style="display:block;width:100%;background:none;border:none;text-align:left" data-act="catTx" data-id="${esc(c.name)}" data-ty="ausgabe">
         <div class="bar-label"><span><span class="legend-dot" style="display:inline-block;background:${catColor(c.name)};margin-right:6px"></span>${esc(c.name)} <span class="mut">(${c.count}×)</span></span><span class="num mut">Ø ${fmt(c.total/a.nMonths)}/Mo.</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${c.total/maxCat*100}%;background:${catColor(c.name)}"></div></div>
       </button>`).join('')}
     </div>`:'<div class="card note">Keine Ausgaben im gewählten Zeitraum.</div>'}
+    ${exclCard(a)}
     ${upload}`;
+}
+function exclCard(a){
+  const hidden=Object.keys(S.hiddenCats);
+  const inR=rangeTxs(U.anaRange),singles=inR.filter(t=>t.skip&&!EXCLUDED.has(t.category));
+  if(!hidden.length&&!singles.length)return '';
+  return `<div class="card"><b>🚫 Nicht in der Auswertung</b><div class="note" style="margin-bottom:6px">Diese Buchungen fließen nicht in Durchschnitte, Diagramme und Budgets ein.</div>
+    ${hidden.map(c=>{const l=inR.filter(t=>t.category===c);return `<div class="bi"><span>${esc(c)} <span class="mut">· ganze Kategorie · ${l.length}×</span></span><span style="display:flex;gap:8px;align-items:center"><span class="num">${fmt(sum(l,t=>t.amount))}</span><button class="chipbtn" data-act="unhideCat" data-id="${esc(c)}">Einbeziehen</button></span></div>`;}).join('')}
+    ${singles.length?`<div class="bi"><span>Einzelne Buchungen <span class="mut">· ${singles.length}×</span></span><span style="display:flex;gap:8px;align-items:center"><span class="num">${fmt(sum(singles,t=>t.amount))}</span><button class="chipbtn" data-act="skipList">Verwalten</button></span></div>`:''}
+  </div>`;
 }
 
 // ── Modals ───────────────────────────────────────────────────────────────────
 function openModal(m){U.modal=m;renderModal();setTimeout(()=>{const el=document.querySelector('#modal [autofocus]');if(el)el.focus();},60);}
-function closeModal(){U.modal=null;renderModal();}
+function closeModal(){const t=U.modal&&U.modal.type;U.modal=null;renderModal();if(t==='catTx'||t==='skipList'||t==='review')render();}
+const skipRow=t=>`<label class="li" style="cursor:pointer"><input type="checkbox" data-change="skipTx" data-id="${esc(t.id)}" ${t.skip?'':'checked'} style="width:22px;height:22px;accent-color:var(--green);flex-shrink:0"/><div class="li-main"><div class="li-t">${esc(t.description)}</div><div class="li-s">${fmtDate(t.date)}</div></div><div class="li-amt num ${t.type==='ausgabe'?'neg':'pos'}">${fmt2(t.amount)}</div></label>`;
+const catList=m=>rangeTxs(U.anaRange).filter(t=>t.category===m.cat&&t.type===m.ty);
+function catSummary(list){
+  const on=list.filter(t=>!t.skip);
+  return `${list.length} Buchungen · <b class="num" style="color:var(--text)">${fmt(sum(on,t=>t.amount))}</b> in der Auswertung (von ${fmt(sum(list,t=>t.amount))}). Häkchen entfernen = Buchung nicht mitrechnen.`;
+}
 function field(id,label,value,attrs=''){return `<label class="lbl" for="${id}">${label}</label><input class="ifield" id="${id}" value="${esc(value)}" ${attrs}/>`;}
 function renderModal(){
   const m=U.modal;const el=$('modal');
@@ -1439,6 +1574,8 @@ function renderModal(){
         <div>${field('f-apr','Zinssatz p. a. (%)',v.apr===''?'':fmtNum(v.apr),'inputmode="decimal" placeholder="12,9"')}</div></div>
       <div class="grid2"><div>${field('f-min','Mindestrate / Monat (€)',v.min===''?'':fmtNum(v.min),'inputmode="decimal" placeholder="150"')}</div>
         <div>${field('f-orig','Ursprünglicher Betrag (€)',v.orig===''?'':fmtNum(v.orig),'inputmode="decimal" placeholder="optional"')}</div></div>
+      ${field('f-match','Zahlungen im Kontoauszug erkennen (Suchbegriffe, Komma)',d?(d.match!=null?d.match:firstWord(d.name)):'','placeholder="z. B. ING" maxlength="80"')}
+      <div class="note" style="margin:-6px 2px 12px">Buchungen mit diesen Begriffen im Empfänger oder Verwendungszweck erscheinen im Plan unter „Bisher gezahlt“.</div>
       <div class="note" style="margin:-4px 2px 14px">Tipp: Den Restbetrag regelmäßig mit dem Kontoauszug abgleichen – Zinsen erhöhen ihn zwischen den Zahlungen.</div>
       ${d&&d.payments.length?`<div class="lbl">Letzte Zahlungen</div><div class="note" style="margin-bottom:12px">${d.payments.slice(-5).reverse().map(p=>`${fmtDate(p.date)}: ${fmt2(p.amount)}`).join('<br>')}</div>`:''}
       <div class="btn-row"><button class="btn-g" data-act="close">Abbrechen</button><button class="btn-p" data-act="saveDebt">Speichern</button></div>
@@ -1450,13 +1587,14 @@ function renderModal(){
       <div class="note" style="margin-bottom:14px">Restbetrag: <b class="num" style="color:var(--text)">${fmt2(d.balance)}</b> · Empfohlen laut Plan: <b class="num pos">${fmt2(Math.min(rec,d.balance))}</b></div>
       ${field('f-amt','Gezahlter Betrag (€)',fmtNum(round2(Math.min(rec,d.balance))),'inputmode="decimal" autofocus')}
       ${field('f-date','Datum',todayISO(),'type="date"')}
+      ${d.apr>0?`<label style="display:flex;gap:10px;align-items:flex-start;font-size:13px;color:var(--muted);margin:-2px 2px 14px"><input type="checkbox" id="f-int" checked style="width:18px;height:18px;margin-top:2px;accent-color:var(--green)"/><span>Zinsanteil (≈ <b class="num">${fmt2(payInterest(d,todayISO()))}</b>) abziehen – nur der Tilgungsanteil verringert den Restbetrag</span></label>`:''}
       <div class="btn-row"><button class="btn-g" data-act="close">Abbrechen</button><button class="btn-p" data-act="savePay" data-id="${esc(d.id)}">Verbuchen</button></div>`;
   }else if(m.type==='tx'){
     const t=m.id?S.transactions.find(x=>x.id===m.id):null;
     const v=t||{description:'',amount:'',date:todayISO(),category:'Lebensmittel',type:'ausgabe'};
     m.ttype??=v.type;
     const cats=m.ttype==='einnahme'?INCOME_CATS:EXPENSE_CATS;
-    const allCats=[...new Set([...cats,v.category])];
+    const allCats=[...new Set([...cats,...(t?[v.category]:[])])];
     inner=`<div class="mtitle">${t?'Buchung bearbeiten':'Neue Buchung'}</div>
       <div class="seg" role="group" aria-label="Art"><button class="${m.ttype==='ausgabe'?'on':''}" data-act="ttype" data-id="ausgabe">Ausgabe</button><button class="${m.ttype==='einnahme'?'on':''}" data-act="ttype" data-id="einnahme">Einnahme</button></div>
       ${field('f-desc','Beschreibung',v.description,`placeholder="z. B. Rewe" maxlength="70" ${t?'':'autofocus'}`)}
@@ -1465,6 +1603,7 @@ function renderModal(){
         <div>${field('f-date','Datum',v.date,'type="date"')}</div></div>
       <label class="lbl" for="f-cat">Kategorie</label>
       <select class="ifield" id="f-cat">${allCats.map(c=>`<option ${c===v.category?'selected':''} value="${esc(c)}">${esc(c)}</option>`).join('')}</select>
+      ${t?`<label class="lbl" for="f-skip">Auswertung</label><select class="ifield" id="f-skip">${(()=>{const rl=!!S.skipRules[ruleKey(t.description,t.type==='einnahme')];return `<option value="count" ${!t.skip?'selected':''}>In Auswertung zählen</option><option value="one" ${t.skip&&!rl?'selected':''}>Nur diese Buchung ausschließen</option><option value="payee" ${rl?'selected':''}>Alle Buchungen dieses Empfängers ausschließen (auch künftige)</option>`;})()}</select>`:''}
       ${t?`<label style="display:flex;gap:10px;align-items:center;font-size:13px;color:var(--muted);margin:-2px 2px 14px"><input type="checkbox" id="f-rule" checked style="width:18px;height:18px;accent-color:var(--green)"/> Kategorie für alle Buchungen von „${esc(t.description.slice(0,28))}“ merken</label>`:''}
       <div class="btn-row"><button class="btn-g" data-act="close">Abbrechen</button><button class="btn-p" data-act="saveTx">Speichern</button></div>
       ${t?`<div style="height:10px"></div><button class="btn-d" data-act="delTx" data-id="${esc(t.id)}">Buchung löschen</button>`:''}`;
@@ -1511,6 +1650,21 @@ function renderModal(){
         <select class="ifield" style="margin:8px 0 0;padding:9px 12px;font-size:14px" data-change="reviewCat" data-id="${esc(gr.key)}" aria-label="Kategorie für ${esc(gr.name)}">${opts(gr.type,gr.cat)}</select>
       </div>`).join(''):'<div class="empty"><div class="empty-ico">🎉</div><div class="empty-t">Alles zugeordnet</div></div>'}
       <button class="btn-p" style="margin-top:8px" data-act="closeRender">Fertig</button>`;
+  }else if(m.type==='catTx'){
+    const list=catList(m);
+    inner=`<div class="mtitle"><span class="legend-dot" style="display:inline-block;background:${catColor(m.cat)};margin-right:8px"></span>${esc(m.cat)}</div>
+      <div class="note" id="cx-sum" style="margin-bottom:10px">${catSummary(list)}</div>
+      <div class="btn-row" style="margin:0 0 6px"><button class="btn-g" data-act="catAll" data-id="off">Alle abwählen</button><button class="btn-g" data-act="catAll" data-id="on">Alle auswählen</button></div>
+      <label class="set-row" style="cursor:pointer"><span><b>Ganze Kategorie ausblenden</b><div class="note">Gilt auch für künftige Buchungen dieser Kategorie</div></span><input type="checkbox" data-change="hideCat" ${S.hiddenCats[m.cat]?'checked':''} style="width:22px;height:22px;accent-color:var(--green)"/></label>
+      <div style="margin:10px 0">${list.slice(0,200).map(skipRow).join('')}${list.length>200?`<div class="note">… und ${list.length-200} ältere Buchungen (werden von „Alle abwählen/auswählen“ mit erfasst).</div>`:''}</div>
+      <div class="btn-row"><button class="btn-g" data-act="showCat" data-id="${esc(m.cat)}">In Buchungen öffnen</button><button class="btn-p" data-act="close">Fertig</button></div>`;
+  }else if(m.type==='skipList'){
+    const list=S.transactions.filter(t=>t.skip);
+    inner=`<div class="mtitle">Ausgeschlossene Buchungen</div>
+      <div class="note" style="margin-bottom:10px">${list.length} Buchungen · ${fmt(sum(list,t=>t.amount))}. Häkchen setzen = wieder in die Auswertung aufnehmen.</div>
+      ${list.length?`<div class="btn-row" style="margin:0 0 10px"><button class="btn-g" data-act="includeAll">Alle wieder einbeziehen</button></div>`:''}
+      ${list.slice(0,200).map(skipRow).join('')||'<div class="empty-s" style="text-align:center">Keine.</div>'}
+      <button class="btn-p" style="margin-top:10px" data-act="close">Fertig</button>`;
   }else if(m.type==='confirm'){
     inner=`<div class="mtitle">${esc(m.title)}</div><div class="note" style="font-size:14px;margin-bottom:18px">${esc(m.text)}</div>
       <div class="btn-row"><button class="btn-g" data-act="close">Abbrechen</button><button class="btn-d" style="background:var(--red);color:#fff;border:none" data-act="confirmOk">${esc(m.ok)}</button></div>`;
@@ -1551,11 +1705,15 @@ function loadSample(){
   if(!S.income)S.income=3100;
   S.onboarded=true;save();
 }
-function downloadFile(name,content,mime){
+async function downloadFile(name,content,mime){
+  // iOS home-screen apps: a plain download link navigates away – use the share sheet ("In Dateien sichern") instead
+  try{const f=new File([content],name,{type:mime});if(navigator.canShare&&navigator.canShare({files:[f]})){await navigator.share({files:[f],title:name});return;}}
+  catch(e){if(e&&e.name==='AbortError')return;}
   const blob=new Blob([content],{type:mime});const url=URL.createObjectURL(blob);
   const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+const safeCell=v=>/^[=+\-@\t\r]/.test(String(v))?"'"+v:v;   // keep Excel from treating bank text as a formula
 const csvCell=v=>{const s=String(v);return /[;"\n\r]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;};
 
 const ACT={
@@ -1578,7 +1736,7 @@ const ACT={
   editDebt:id=>openModal({type:'debt',id}),
   pickIcon:id=>{U.modal.icon=id;document.querySelectorAll('#modal .emoji-row button').forEach(b=>b.classList.toggle('on',b.dataset.id===id));},
   saveDebt:()=>{
-    const name=val('f-name'),bal=parseNum(val('f-bal')),apr=parseNum(val('f-apr')||'0'),min=parseNum(val('f-min')||'0');
+    const name=val('f-name'),bal=parseNum(val('f-bal')),apr=parseNum(val('f-apr')||'0'),min=parseNum(val('f-min')||'0'),match=val('f-match');
     const origIn=val('f-orig');const orig=origIn?parseNum(origIn):NaN;
     if(!name){toast('Bitte eine Bezeichnung eingeben','err');return;}
     if(!(bal>=0)){toast('Restbetrag ist ungültig','err');return;}
@@ -1586,9 +1744,9 @@ const ACT={
     if(!(min>=0)){toast('Mindestrate ist ungültig','err');return;}
     const m=U.modal;
     if(m.id){
-      S.debts=S.debts.map(d=>d.id!==m.id?d:{...d,name,balance:round2(bal),apr,min:round2(min),icon:m.icon,orig:round2(Math.max(bal,orig>0?orig:d.orig))});
+      S.debts=S.debts.map(d=>{if(d.id!==m.id)return d;const o={...d,name,balance:round2(bal),apr,min:round2(min),icon:m.icon,orig:round2(Math.max(bal,orig>0?orig:d.orig))};if(match)o.match=match;else delete o.match;return o;});
     }else{
-      S.debts.push(normalizeDebt({id:uid(),name,balance:round2(bal),orig:orig>0?orig:bal,apr,min,icon:m.icon,color:DEBT_COLORS[S.debts.length%DEBT_COLORS.length]}));
+      S.debts.push(normalizeDebt({id:uid(),name,balance:round2(bal),orig:orig>0?orig:bal,apr,min,icon:m.icon,color:DEBT_COLORS[S.debts.length%DEBT_COLORS.length],...(match?{match}:{})}));
     }
     S.onboarded=true;save();closeModal();render();toast(m.id?'Gespeichert':'Schuld hinzugefügt');
   },
@@ -1605,11 +1763,16 @@ const ACT={
     if(!(amt>0)){toast('Bitte einen Betrag eingeben','err');return;}
     const before=S.debts.find(d=>d.id===id);
     const snap=JSON.parse(JSON.stringify(before));
-    S.debts=S.debts.map(d=>d.id!==id?d:{...d,balance:round2(Math.max(0,d.balance-amt)),payments:[...d.payments,{date,amount:round2(amt)}].slice(-60)});
+    const intr=before.apr>0&&$('f-int')?.checked!==false?Math.min(amt,payInterest(before,date)):0;
+    S.debts=S.debts.map(d=>d.id!==id?d:{...d,balance:round2(Math.max(0,d.balance-(amt-intr))),payments:[...d.payments,{date,amount:round2(amt),...(intr>0?{interest:round2(intr)}:{})}].slice(-600)});
     save();closeModal();render();
     const now=S.debts.find(d=>d.id===id);
-    toast(now.balance<=0?`🎉 ${now.name} ist abbezahlt!`:`${fmt2(amt)} verbucht 💪`,'ok',()=>{S.debts=S.debts.map(d=>d.id===id?snap:d);save();render();});
+    toast(now.balance<=0?`🎉 ${now.name} ist abbezahlt!`:`${fmt2(amt)} verbucht${intr>0?` (davon Zinsen ${fmt2(intr)})`:''} 💪`,'ok',()=>{S.debts=S.debts.map(d=>d.id===id?snap:d);save();render();});
   },
+  planMode:id=>{S.planMode=id==='budget'?'budget':'min';save();render();},
+  planDebt:id=>{U.planDebt=id;U.showAllSched=false;U.showAllPay=false;render();},
+  toggleSched:()=>{U.showAllSched=!U.showAllSched;render();},
+  toggleAllPay:()=>{U.showAllPay=!U.showAllPay;render();},
   strategy:id=>{S.strategy=id;save();render();},
   // Expenses
   addExp:()=>openModal({type:'exp'}),
@@ -1633,9 +1796,10 @@ const ACT={
   editTx:id=>openModal({type:'tx',id}),
   ttype:id=>{
     // keep typed values when switching type
-    const keep={d:val('f-desc'),a:val('f-amt'),dt:val('f-date')};
+    const keep={d:val('f-desc'),a:val('f-amt'),dt:val('f-date'),c:val('f-cat')};
     U.modal.ttype=id;renderModal();
     $('f-desc').value=keep.d;$('f-amt').value=keep.a;$('f-date').value=keep.dt;
+    const sel=$('f-cat');if(sel)sel.value=[...sel.options].some(o=>o.value===keep.c)?keep.c:sel.options[0].value;
   },
   saveTx:()=>{
     const desc=val('f-desc'),amt=parseNum(val('f-amt')),date=val('f-date'),cat=val('f-cat');
@@ -1650,6 +1814,12 @@ const ACT={
       Object.assign(t,{description:desc,amount:round2(amt),date,category:cat,type:m.ttype});
       if(changed&&!learn)t.catManual=true;
       const n=learn?learnRule(t.description,t.type,cat):0;
+      const sk=$('f-skip')?.value;
+      if(sk){
+        const rk=ruleKey(t.description,t.type==='einnahme'),pk=payeeKey(t.description),same=x=>x.type===t.type&&payeeKey(x.description)===pk;
+        if(sk==='payee'){S.skipRules[rk]=1;S.transactions.forEach(x=>{if(same(x))x.skip=true;});}
+        else{const had=!!S.skipRules[rk];delete S.skipRules[rk];if(had)S.transactions.forEach(x=>{if(same(x))x.skip=false;});t.skip=sk==='one';}
+      }
       sortTx(S.transactions);save();closeModal();render();
       toast(n?`Gespeichert · ${n} weitere angepasst`:'Gespeichert');
     }else{
@@ -1663,7 +1833,12 @@ const ACT={
     toast('Buchung gelöscht','ok',()=>{S.transactions.push(t);sortTx(S.transactions);save();render();});
   },
   moreTx:()=>{U.txLimit+=1000;$('tx-list').innerHTML=txListHTML();},
-  showCat:id=>{U.txCat=id;U.txQuery='';S.tab='transactions';render();window.scrollTo(0,0);},
+  catTx:(id,el)=>openModal({type:'catTx',cat:id,ty:el.dataset.ty==='einnahme'?'einnahme':'ausgabe'}),
+  catAll:id=>{catList(U.modal).forEach(t=>{t.skip=id==='off';});save();renderModal();},
+  unhideCat:id=>{delete S.hiddenCats[id];save();render();toast('Wieder in der Auswertung');},
+  skipList:()=>openModal({type:'skipList'}),
+  includeAll:()=>{S.transactions.forEach(t=>{t.skip=false;});S.skipRules={};save();renderModal();render();toast('Alle Buchungen einbezogen');},
+  showCat:id=>{U.modal=null;renderModal();U.txCat=id;U.txQuery='';S.tab='transactions';render();window.scrollTo(0,0);},
   showMonth:id=>{U.txMonth=id;U.txCat='';U.txQuery='';S.tab='transactions';render();window.scrollTo(0,0);},
   clearMonth:()=>{U.txMonth='';render();},
   clearCat:()=>{U.txCat='';render();},
@@ -1686,7 +1861,7 @@ const ACT={
     if(!S.transactions.length){toast('Keine Buchungen vorhanden','err');return;}
     // Semicolon + decimal comma so German Excel opens it correctly.
     const rows=[['Datum','Beschreibung','Verwendungszweck','Kategorie','Betrag (EUR)','Typ'],
-      ...S.transactions.map(t=>[fmtDate(t.date),t.description,t.purpose,t.category,(t.type==='ausgabe'?-t.amount:t.amount).toFixed(2).replace('.',','),t.type==='ausgabe'?'Ausgabe':'Einnahme'])];
+      ...S.transactions.map(t=>[fmtDate(t.date),safeCell(t.description),safeCell(t.purpose),t.category,(t.type==='ausgabe'?-t.amount:t.amount).toFixed(2).replace('.',','),t.type==='ausgabe'?'Ausgabe':'Einnahme'])];
     downloadFile(`debtfree-buchungen-${todayISO()}.csv`,'﻿'+rows.map(r=>r.map(csvCell).join(';')).join('\r\n'),'text/csv;charset=utf-8');
     toast('Exportiert – in Excel öffnen');
   },
@@ -1725,6 +1900,13 @@ document.addEventListener('change',e=>{
     else if(!isNaN(v)){S.balance={amount:round2(v),date:todayISO()};save();render();}
     else toast('Ungültiger Betrag','err');
   }
+  else if(k==='skipTx'){
+    const t=S.transactions.find(x=>x.id===el.dataset.id);
+    if(t){t.skip=!el.checked;save();const e=$('cx-sum');if(e&&U.modal&&U.modal.type==='catTx')e.innerHTML=catSummary(catList(U.modal));}
+  }
+  else if(k==='hideCat'){
+    const c=U.modal&&U.modal.cat;if(c){if(el.checked)S.hiddenCats[c]=1;else delete S.hiddenCats[c];save();}
+  }
   else if(k==='reviewCat'){
     const [type,pk]=el.dataset.id.split('|');
     const t=S.transactions.find(x=>x.type===type&&payeeKey(x.description)===pk);
@@ -1737,7 +1919,7 @@ document.addEventListener('input',e=>{
   if(k==='txQuery'){U.txQuery=el.value;U.txLimit=400;$('tx-list').innerHTML=txListHTML();}
   else if(k==='whatIf'){
     U.whatIf=+el.value;const f=figures();
-    const simW=U.whatIf>0?simulate(S.debts,f.budget,S.strategy,U.whatIf):null;
+    const simW=U.whatIf>0?simFor(f,U.whatIf):null;
     $('wi-val').textContent=`+${fmt(U.whatIf)}/Mo.`;$('wi-res').innerHTML=whatIfText(f,simW);
   }
 });
