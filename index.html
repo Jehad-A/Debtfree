@@ -108,7 +108,7 @@ button{cursor:pointer}
 select.ifield option{background:var(--card)}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .seg{display:flex;background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:3px;margin-bottom:12px}
-.seg button{flex:1;border:none;background:transparent;border-radius:9px;padding:9px 6px;font-size:13px;font-weight:700;color:var(--muted)}
+.seg button{flex:1;border:none;background:transparent;border-radius:9px;padding:11px 6px;font-size:13px;font-weight:700;color:var(--muted)}
 .seg button.on{background:var(--card2);color:var(--text);box-shadow:inset 0 0 0 1px var(--border)}
 .emoji-row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
 .emoji-row button{width:40px;height:40px;border-radius:10px;border:1px solid var(--border);background:var(--bg);font-size:19px}
@@ -133,9 +133,9 @@ select.ifield option{background:var(--card)}
 /* ── Budget ── */
 .bi{display:flex;justify-content:space-between;align-items:center;padding:6px 0;font-size:14px;color:var(--muted)}
 .bi.total{border-top:1px solid var(--border);margin-top:8px;padding-top:10px;color:var(--text);font-weight:700}
-.aedit{display:flex;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:9px 10px;min-height:40px}
+.aedit{display:flex;align-items:center;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:0 10px;min-height:40px}
 .aedit:focus-within{border-color:var(--green)}
-.einput{background:transparent;border:none;font-weight:700;font-size:15px;width:84px;outline:none;text-align:right;font-family:var(--mono)}
+.einput{background:transparent;border:none;font-weight:700;font-size:15px;width:84px;outline:none;text-align:right;font-family:var(--mono);padding:9px 0}
 .esign{color:var(--muted);font-size:13px;margin-left:4px}
 
 /* ── Analytics ── */
@@ -163,7 +163,7 @@ svg text{font-family:var(--mono)}
 .phase{background:var(--card);border-radius:15px;padding:14px 15px;margin-bottom:9px;border:1px solid var(--border);border-left:4px solid}
 .phase-chips{display:flex;gap:7px;margin-top:9px;flex-wrap:wrap}
 .chip{background:var(--bg);border:1px solid var(--border);border-radius:20px;padding:4px 11px;font-size:12px;color:var(--muted)}
-input[type=range]{width:100%;accent-color:var(--green);margin:10px 0 4px}
+input[type=range]{width:100%;accent-color:var(--green);margin:10px 0 4px;height:28px}
 
 /* ── Modal ── */
 .overlay{position:fixed;inset:0;background:rgba(0,0,0,.8);display:flex;align-items:flex-end;z-index:1100;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
@@ -423,7 +423,9 @@ function parseNum(v){
   if(typeof v==='number')return v;
   let s=String(v??'').replace(/[€\s ]/g,'');
   if(!s)return NaN;
-  if(s.includes(','))s=s.replace(/\./g,'').replace(',','.');
+  const lc=s.lastIndexOf(','),ld=s.lastIndexOf('.');
+  if(lc>=0&&ld>lc)s=s.replace(/,/g,'');                       // "1,234.56" (US style)
+  else if(lc>=0)s=s.replace(/\./g,'').replace(',','.');       // "1.234,56" (German)
   else if(/^-?\d{1,3}(\.\d{3})+$/.test(s))s=s.replace(/\./g,'');   // "1.234" → 1234
   return /^-?\d*\.?\d+$/.test(s)?parseFloat(s):NaN;
 }
@@ -483,9 +485,12 @@ function hydrate(raw){
 function sortTx(arr){arr.sort((a,b)=>b.date.localeCompare(a.date));}
 
 function load(){
+  let cur=null;try{cur=localStorage.getItem(STORE_KEY);}catch{}
+  if(cur){
+    try{S=hydrate(JSON.parse(cur));return;}
+    catch(e){console.error('Laden fehlgeschlagen',e);try{localStorage.setItem('df4_corrupt',cur);}catch{}}   // keep a copy, then try the old version's data
+  }
   try{
-    const cur=localStorage.getItem(STORE_KEY);
-    if(cur){S=hydrate(JSON.parse(cur));return;}
     const old=localStorage.getItem(LEGACY_KEY);
     if(old){
       // Migrate v3 data. v3 had a fixed income of €3.100; keep that so the plan doesn't change.
@@ -495,7 +500,7 @@ function load(){
         transactions:(p.transactions||[]).map(t=>({...t,src:'import'}))});
       save();
     }
-  }catch(e){console.error('Laden fehlgeschlagen',e);try{const raw=localStorage.getItem(STORE_KEY);if(raw)localStorage.setItem('df4_corrupt',raw);}catch{}}
+  }catch(e){console.error('Migration fehlgeschlagen',e);}
 }
 let saveFailed=false,dataRev=0;
 function save(){
@@ -1085,6 +1090,7 @@ document.addEventListener('visibilitychange',()=>{
 // ── Toast ────────────────────────────────────────────────────────────────────
 let toastTimer=null,toastUndo=null;
 function toast(msg,type='ok',undo=null){
+  if(saveFailed&&type==='ok'){msg='⚠️ Nicht gespeichert – Speicher voll. Bitte Backup erstellen.';type='err';}
   toastUndo=undo;
   $('toast').innerHTML=`<div class="toast ${type}"><span>${esc(msg)}</span>${undo?'<button data-act="undo">Rückgängig</button>':''}</div>`;
   clearTimeout(toastTimer);
@@ -1546,7 +1552,7 @@ function renderAnalytics(f){
       🏷️ <b>${a.unsortedPayees} Empfänger</b> noch nicht eindeutig zugeordnet (${[a.unsortedOut?fmt(a.unsortedOut)+' Ausgaben':'',a.unsortedIn?fmt(a.unsortedIn)+' Einnahmen':''].filter(Boolean).join(', ')}). Solange z. B. Umbuchungen zwischen eigenen Konten nicht markiert sind, stimmen die Durchschnitte nicht.
       <span style="text-decoration:underline;font-weight:700">Jetzt zuordnen →</span></button>`:''}
     ${a.excludedTotal?`<div class="note" style="margin:-2px 4px 10px">Nicht mitgezählt: ${fmt(a.excludedTotal)} Umbuchungen zwischen eigenen Konten und Kreditauszahlungen.</div>`:''}
-    ${a.incCats.length?`<div class="card"><b>Einnahmen</b><div class="note" style="margin-bottom:6px">Tippen → Buchungen ansehen und abwählen</div>${a.incCats.map(c=>`<button class="bi" style="width:100%;background:none;border:none;text-align:left;cursor:pointer" data-act="catTx" data-id="${esc(c.name)}" data-ty="einnahme"><span><span class="legend-dot" style="display:inline-block;background:${catColor(c.name)};margin-right:6px"></span>${esc(c.name)} <span class="mut">(${c.count}×)</span></span><span class="num pos">${fmt(c.total)}</span></button>`).join('')}</div>`:''}
+    ${a.incCats.length?`<div class="card"><b>Einnahmen</b><div class="note" style="margin-bottom:6px">Tippen → Buchungen ansehen und abwählen</div>${a.incCats.map(c=>`<button class="bi" style="width:100%;background:none;border:none;text-align:left;cursor:pointer;padding:10px 0" data-act="catTx" data-id="${esc(c.name)}" data-ty="einnahme"><span><span class="legend-dot" style="display:inline-block;background:${catColor(c.name)};margin-right:6px"></span>${esc(c.name)} <span class="mut">(${c.count}×)</span></span><span class="num pos">${fmt(c.total)}</span></button>`).join('')}</div>`:''}
     <div class="card">
       <b>Monatsverlauf</b><div class="note" style="margin-bottom:10px">Einnahmen vs. Ausgaben · Monat antippen für Details</div>
       ${cashflowSVG(a.months)}
@@ -1562,7 +1568,7 @@ function renderAnalytics(f){
     ${insights.length?`<div class="stitle"><span>Erkenntnisse</span></div>${insights.map(i=>`<div class="insight ${i.type}"><span class="insight-ico">${i.ico}</span><div><div class="insight-t">${esc(i.title)}</div><div class="insight-b">${esc(i.body)}</div></div></div>`).join('')}`:''}
     <div class="card">
       <b>Top-Kategorien</b><div class="note" style="margin-bottom:12px">Tippen → Buchungen ansehen und einzelne abwählen, die nicht in die Auswertung gehören</div>
-      ${a.cats.slice(0,14).map(c=>`<button class="bar-item" style="display:block;width:100%;background:none;border:none;text-align:left" data-act="catTx" data-id="${esc(c.name)}" data-ty="ausgabe">
+      ${a.cats.slice(0,14).map(c=>`<button class="bar-item" style="display:block;width:100%;background:none;border:none;text-align:left;padding:6px 0" data-act="catTx" data-id="${esc(c.name)}" data-ty="ausgabe">
         <div class="bar-label"><span><span class="legend-dot" style="display:inline-block;background:${catColor(c.name)};margin-right:6px"></span>${esc(c.name)} <span class="mut">(${c.count}×)</span></span><span class="num mut">Ø ${fmt(c.total/a.nMonths)}/Mo.</span></div>
         <div class="bar-track"><div class="bar-fill" style="width:${c.total/maxCat*100}%;background:${catColor(c.name)}"></div></div>
       </button>`).join('')}
@@ -1835,7 +1841,7 @@ const ACT={
     const keep={d:val('f-desc'),a:val('f-amt'),dt:val('f-date'),c:val('f-cat')};
     U.modal.ttype=id;renderModal();
     $('f-desc').value=keep.d;$('f-amt').value=keep.a;$('f-date').value=keep.dt;
-    const sel=$('f-cat');if(sel)sel.value=[...sel.options].some(o=>o.value===keep.c)?keep.c:sel.options[0].value;
+    const sel=$('f-cat');if(sel)sel.value=(id==='einnahme'?INCOME_CATS:EXPENSE_CATS).includes(keep.c)&&[...sel.options].some(o=>o.value===keep.c)?keep.c:sel.options[0].value;
   },
   saveTx:()=>{
     const desc=val('f-desc'),amt=parseNum(val('f-amt')),date=val('f-date'),cat=val('f-cat');
