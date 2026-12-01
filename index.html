@@ -836,7 +836,9 @@ function detectStream(txs,maxCv=0.25){
   if(fit<0.75)return null;
   const amts=txs.map(t=>t.amount),mean=sum(amts)/amts.length;
   const cv=Math.sqrt(sum(amts,a=>(a-mean)**2)/amts.length)/(mean||1);
-  if(cv>maxCv)return null;
+  // A price change (rent 900 → 1500) makes the whole series look variable although the latest amounts agree
+  const stepped=txs.length>=4&&Math.abs(amts[amts.length-1]-amts[amts.length-2])<=0.03*amts[amts.length-1];
+  if(cv>maxCv&&!(stepped&&cv<0.6))return null;
   const amount=median(amts.slice(-3));
   const last=txs[txs.length-1].date;
   return {cadence:cad,amount,variable:cv>0.03,monthly:amount*30.44/cad.d,last,next:addMonthsISO(last,cad.k),count:txs.length,day:+last.slice(8,10)};
