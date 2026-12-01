@@ -1289,13 +1289,27 @@ function debtPayments(d){
   }
   return [...bank,...manual].sort((a,b)=>b.date.localeCompare(a.date));
 }
+/** When no bank booking is linked yet: payees whose debits match the contractual rate of this debt. */
+function suggestPayees(d){
+  if(!(d.min>0))return [];
+  const tol=Math.max(1,d.min*0.02),g={};
+  for(const t of S.transactions){
+    if(t.type!=='ausgabe'||t.src!=='import'||Math.abs(t.amount-d.min)>tol||!['Schuldentilgung','Sonstiges','Überweisung an Personen'].includes(t.category))continue;
+    const k=payeeKey(t.description);if(!k)continue;
+    (g[k]??={name:t.description,n:0,amount:t.amount}).n++;
+  }
+  const all=Object.values(g).sort((a,b)=>b.n-a.n),mx=all.length?all[0].n:0;
+  return all.filter(x=>x.n>=Math.min(2,mx)).slice(0,2);   // repeated debits first; one-off hits only if nothing repeats
+}
 function ledgerCard(d){
   const list=debtPayments(d),total=sum(list,p=>p.amount),rows=U.showAllPay?list:list.slice(0,10),tk=debtTokens(d);
+  const sug=list.some(p=>p.src==='bank')?[]:suggestPayees(d);
   return `<div class="card">
     <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><b>Bisher gezahlt</b><span class="num pos">${fmt2(total)}</span></div>
     <div class="note" style="margin:2px 0 10px">${list.length} ${list.length===1?'Zahlung':'Zahlungen'} · Mindestrate laut Vertrag ${fmt2(d.min)}/Mo.</div>
     ${rows.length?rows.map(p=>`<div class="bi" style="padding:7px 0;border-top:1px solid var(--border)"><span>${fmtDate(p.date)} <span class="chip" style="padding:1px 8px;font-size:11px">${p.src==='bank'?'Kontoauszug':'Manuell'}</span>${p.interest?`<span class="note"> · davon Zinsen ${fmt2(p.interest)}</span>`:''}</span><span class="num" style="color:var(--text)">${fmt2(p.amount)}</span></div>`).join('')
       :`<div class="note">Noch keine Zahlungen. Importiere deinen Kontoauszug – Buchungen mit ${tk.length?tk.map(t=>`„${esc(t)}“`).join(' oder '):'passenden Begriffen'} im Empfänger oder Verwendungszweck werden automatisch erkannt – oder erfasse eine Zahlung manuell.</div>`}
+    ${sug.length?`<div class="alert a" style="margin-top:10px">Passende Abbuchungen gefunden – gehört eine davon zu dieser Schuld?<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${sug.map(x=>`<button class="chipbtn on" data-act="linkPayee" data-id="${esc(d.id)}" data-name="${esc(x.name)}">${esc(x.name.slice(0,26))} · ${x.n}× ${fmt2(x.amount)}</button>`).join('')}</div></div>`:''}
     ${list.length>10?`<button class="btn-g" style="margin-top:8px" data-act="toggleAllPay">${U.showAllPay?'Weniger anzeigen':`Alle ${list.length} anzeigen`}</button>`:''}
     <div class="btn-row"><button class="btn-g" data-act="pay" data-id="${esc(d.id)}">＋ Zahlung erfassen</button><button class="btn-g" data-act="editDebt" data-id="${esc(d.id)}">Erkennung ändern</button></div>
     <div class="note" style="margin-top:8px">Zahlungen aus dem Kontoauszug werden nur angezeigt und ändern den Restbetrag nicht. Manuell erfasste Zahlungen verringern ihn.</div>
@@ -1768,6 +1782,10 @@ const ACT={
     save();closeModal();render();
     const now=S.debts.find(d=>d.id===id);
     toast(now.balance<=0?`🎉 ${now.name} ist abbezahlt!`:`${fmt2(amt)} verbucht${intr>0?` (davon Zinsen ${fmt2(intr)})`:''} 💪`,'ok',()=>{S.debts=S.debts.map(d=>d.id===id?snap:d);save();render();});
+  },
+  linkPayee:(id,el)=>{
+    const name=el.dataset.name.toLowerCase().replace(/[,;]/g,' ').replace(/\s+/g,' ').trim().slice(0,40);
+    S.debts=S.debts.map(x=>x.id!==id?x:{...x,match:x.match?x.match+', '+name:name});save();render();toast('Zahlungen verknüpft');
   },
   planMode:id=>{S.planMode=id==='budget'?'budget':'min';save();render();},
   planDebt:id=>{U.planDebt=id;U.showAllSched=false;U.showAllPay=false;render();},
