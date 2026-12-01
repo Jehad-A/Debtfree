@@ -439,7 +439,7 @@ function durationText(m){if(m<12)return `${m} ${m===1?'Monat':'Monate'}`;const y
 function freshState(){
   return {v:4,tab:'dashboard',income:0,strategy:'avalanche',debts:[],
     expenses:DEFAULT_EXPENSES.map(e=>({...e,id:uid()})),transactions:[],rules:{},onboarded:false,
-    catBudgets:{},ignoredContracts:{},balance:null,planMode:'min',hiddenCats:{},skipRules:{}};
+    catBudgets:{},ignoredContracts:{},balance:null,lastBackup:'',planMode:'min',hiddenCats:{},skipRules:{}};
 }
 let S=freshState();
 // UI-only state (never persisted)
@@ -471,6 +471,7 @@ function hydrate(raw){
   if(['dashboard','plan','budget','transactions','analytics'].includes(raw.tab))s.tab=raw.tab;
   s.onboarded=!!raw.onboarded;
   s.planMode=raw.planMode==='budget'?'budget':'min';
+  s.lastBackup=/^\d{4}-\d{2}-\d{2}$/.test(raw.lastBackup)?raw.lastBackup:'';
   for(const k of ['hiddenCats','skipRules'])if(raw[k]&&typeof raw[k]==='object')for(const [a,b] of Object.entries(raw[k]))if(b)s[k][a]=1;
   s.catVersion=+raw.catVersion||0;
   if(raw.catBudgets&&typeof raw.catBudgets==='object')for(const [k,v] of Object.entries(raw.catBudgets)){const n=parseNum(v);if(n>0)s.catBudgets[k]=n;}
@@ -1180,6 +1181,7 @@ function renderDash(f){
   const recent=S.transactions.slice(0,4);
   return `
     ${planWarning(f)}
+    ${backupNudge()}
     <div class="row2">
       <div class="scard"><div class="scard-lbl">Für Schulden / Monat</div><div class="scard-val num ${f.budget>=0?'pos':'neg'}">${fmt(f.budget)}</div><div class="scard-hint">Einkommen − Fixkosten</div></div>
       <div class="scard"><div class="scard-lbl">${f.mode==='min'?'Spielraum / Monat':'Davon Extra-Tilgung'}</div><div class="scard-val num ${f.extra>=0?'pos':'neg'}">${fmt(f.extra)}</div><div class="scard-hint">${f.mode==='min'?'Budget − Mindestraten':'über Mindestraten'}</div></div>
@@ -1196,6 +1198,12 @@ function renderDash(f){
   `;
 }
 
+function backupNudge(){
+  if(U.backupDismiss||!(S.transactions.length>20||S.lastBackup))return '';
+  const age=S.lastBackup?dayNum(todayISO())-dayNum(S.lastBackup):999;
+  if(age<30)return '';
+  return `<div class="alert a" style="display:flex;gap:10px;align-items:center;justify-content:space-between"><span>💾 ${S.lastBackup?`Letztes Backup vor ${age} Tagen`:'Noch kein Backup'} – deine Daten liegen nur auf diesem Gerät.</span><span style="display:flex;gap:6px;flex-shrink:0"><button class="chipbtn on" data-act="backup">Sichern</button><button class="chipbtn" data-act="dismissBackup">Später</button></span></div>`;
+}
 function forecastCard(){
   const fc=forecast();
   if(!fc)return '';
@@ -1426,10 +1434,10 @@ function renderBudget(f){
     <div class="card">
       <div class="bi"><label for="inc">Nettoeinkommen / Monat</label>
         <div class="aedit"><input id="inc" class="einput" inputmode="decimal" value="${esc(fmtNum(S.income))}" data-change="income" aria-label="Nettoeinkommen"/><span class="esign">€</span></div></div>
-      <div class="bi"><span>Fixkosten</span><span class="num warnc">− ${fmt(f.totalExp)}</span></div>
-      <div class="bi total"><span>Für Schulden verfügbar</span><span class="num ${f.budget>=0?'pos':'neg'}">${fmt(f.budget)}</span></div>
-      <div class="bi"><span>davon Mindestraten</span><span class="num" style="color:var(--blue)">${fmt(f.minSum)}</span></div>
-      <div class="bi"><span>davon Extra-Tilgung</span><span class="num ${f.extra>=0?'pos':'neg'}">${fmt(f.extra)}</span></div>
+      <div class="bi"><span>Fixkosten</span><span class="num warnc" id="bs-fix">− ${fmt(f.totalExp)}</span></div>
+      <div class="bi total"><span>Für Schulden verfügbar</span><span class="num ${f.budget>=0?'pos':'neg'}" id="bs-free">${fmt(f.budget)}</span></div>
+      <div class="bi"><span>davon Mindestraten</span><span class="num" style="color:var(--blue)" id="bs-min">${fmt(f.minSum)}</span></div>
+      <div class="bi"><span>davon Extra-Tilgung</span><span class="num ${f.extra>=0?'pos':'neg'}" id="bs-extra">${fmt(f.extra)}</span></div>
     </div>
     <div class="stitle"><span>Fixkosten (ohne Kreditraten)</span><button class="chipbtn" data-act="addExp">＋ Neu</button></div>
     ${S.expenses.length?S.expenses.map(e=>`
@@ -1885,7 +1893,8 @@ const ACT={
   },
   anaRange:id=>{U.anaRange=id;render();},
   // Settings
-  backup:()=>{downloadFile(`debtfree-backup-${todayISO()}.json`,JSON.stringify({app:'DebtFree',exported:new Date().toISOString(),data:S},null,1),'application/json');toast('Backup gespeichert');},
+  dismissBackup:()=>{U.backupDismiss=true;render();},
+  backup:()=>{S.lastBackup=todayISO();save();downloadFile(`debtfree-backup-${todayISO()}.json`,JSON.stringify({app:'DebtFree',exported:new Date().toISOString(),data:S},null,1),'application/json');toast('Backup gespeichert');render();},
   restore:()=>$('file-backup').click(),
   clearRules:()=>{S.rules={};save();renderModal();toast('Zuordnungen zurückgesetzt');},
   pinChange:()=>{closeModal();showPin('setup');},
@@ -1902,15 +1911,34 @@ document.addEventListener('click',e=>{
   const fn=ACT[el.dataset.act];
   if(fn)fn(el.dataset.id,el,e);
 });
+// Re-render after an edit – but not while the user is hopping to the next input field: replacing the DOM
+// then would close the keyboard (iOS) and drop the focus. In that case only the summary numbers are patched.
+let softT=0,softPending=false;
+function patchBudget(){
+  if(S.tab!=='budget')return;
+  const f=figures(),set=(id,t,c)=>{const e=$(id);if(e){e.textContent=t;e.className='num '+c;}};
+  set('bs-fix','− '+fmt(f.totalExp),'warnc');set('bs-free',fmt(f.budget),f.budget>=0?'pos':'neg');set('bs-min',fmt(f.minSum),'');set('bs-extra',fmt(f.extra),f.extra>=0?'pos':'neg');
+}
+function softRender(){
+  clearTimeout(softT);softPending=true;
+  softT=setTimeout(()=>{
+    const a=document.activeElement;
+    if(a&&a.tagName==='INPUT'&&$('root').contains(a))patchBudget();else{softPending=false;render();}
+  },80);
+}
+document.addEventListener('focusout',e=>{
+  if(!softPending||e.relatedTarget)return;
+  setTimeout(()=>{const a=document.activeElement;if(softPending&&!(a&&a.tagName==='INPUT')){softPending=false;render();}},80);
+});
 document.addEventListener('change',e=>{
   const el=e.target;const k=el.dataset.change;if(!k)return;
-  if(k==='income'){const v=parseNum(el.value);if(v>=0){S.income=round2(v);save();}render();}
-  else if(k==='expAmount'){const v=parseNum(el.value);if(v>=0){S.expenses=S.expenses.map(x=>x.id===el.dataset.id?{...x,amount:round2(v)}:x);save();}else toast('Ungültiger Betrag','err');render();}
+  if(k==='income'){const v=parseNum(el.value);if(v>=0){S.income=round2(v);save();}softRender();}
+  else if(k==='expAmount'){const v=parseNum(el.value);if(v>=0){S.expenses=S.expenses.map(x=>x.id===el.dataset.id?{...x,amount:round2(v)}:x);save();}else toast('Ungültiger Betrag','err');softRender();}
   else if(k==='txCat'){U.txCat=el.value;U.txLimit=400;$('tx-list').innerHTML=txListHTML();}
   else if(k==='catBudget'){
     const v=el.value.trim()===''?0:parseNum(el.value);
     if(v>=0){if(v>0)S.catBudgets[el.dataset.id]=round2(v);else delete S.catBudgets[el.dataset.id];save();}else toast('Ungültiger Betrag','err');
-    render();
+    softRender();
   }
   else if(k==='balance'){
     const v=el.value.trim()===''?null:parseNum(el.value);
