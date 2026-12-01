@@ -484,11 +484,16 @@ function hydrate(raw){
 }
 function sortTx(arr){arr.sort((a,b)=>b.date.localeCompare(a.date));}
 
+let loadBroken=false;
 function load(){
   let cur=null;try{cur=localStorage.getItem(STORE_KEY);}catch{}
   if(cur){
-    try{S=hydrate(JSON.parse(cur));return;}
-    catch(e){console.error('Laden fehlgeschlagen',e);try{localStorage.setItem('df4_corrupt',cur);}catch{}}   // keep a copy, then try the old version's data
+    try{S=hydrate(JSON.parse(cur));}
+    catch(e){   // stored data unreadable: keep it untouched (plus a copy) until the user decides
+      console.error('Laden fehlgeschlagen',e);loadBroken=true;
+      try{localStorage.setItem('df4_corrupt',cur);}catch{}
+    }
+    return;
   }
   try{
     const old=localStorage.getItem(LEGACY_KEY);
@@ -504,7 +509,8 @@ function load(){
 }
 let saveFailed=false,dataRev=0;
 function save(){
-  dataRev++;   // invalidates derived caches (recurring payments)
+  dataRev++;
+  if(loadBroken)return;   // never overwrite data that could not be read   // invalidates derived caches (recurring payments)
   try{localStorage.setItem(STORE_KEY,JSON.stringify(S));saveFailed=false;}
   catch(e){saveFailed=true;}
 }
@@ -1080,7 +1086,7 @@ function forgotPin(){
 function wipeAll(){[STORE_KEY,LEGACY_KEY,PIN_KEY,LEGACY_PIN_KEY,PIN_FAIL_KEY].forEach(k=>{try{localStorage.removeItem(k);}catch{}});}
 function unlockApp(){
   U.unlocked=true;$('pin-screen').hidden=true;$('pin-screen').innerHTML='';$('root').hidden=false;
-  if(!S.onboarded&&!S.debts.length&&!S.income){openModal({type:'welcome'});}
+  if(!loadBroken&&!S.onboarded&&!S.debts.length&&!S.income){openModal({type:'welcome'});}
   render();
 }
 let hiddenAt=0;
@@ -1114,6 +1120,7 @@ function render(){
   }
   $('root').innerHTML=`
     ${renderHeader(f)}
+    ${loadBroken?'<div class="alert r" style="margin:0 14px 10px">⚠️ Deine gespeicherten Daten konnten nicht gelesen werden. Es wird nichts überschrieben (Kopie: „df4_corrupt“). <button class="chipbtn on" data-act="acceptFresh">Mit leeren Daten starten</button> – oder ⚙️ → Backup einspielen.</div>':''}
     ${saveFailed?'<div class="alert r" style="margin:0 14px 10px">⚠️ Speichern fehlgeschlagen – der Speicher ist voll. Bitte erstelle jetzt ein Backup (⚙️ → Sichern).</div>':''}
     <main class="content fade">${body}</main>
     ${S.tab==='transactions'?'<button class="fab" data-act="addTx" aria-label="Buchung hinzufügen">＋</button>':''}
@@ -1300,7 +1307,8 @@ function catBudgetSection(){
 }
 
 function monthShort(n){const d=new Date();d.setDate(1);d.setMonth(d.getMonth()+n);return `${DE_MONTHS[d.getMonth()]} ${String(d.getFullYear()).slice(2)}`;}
-const firstWord=n=>String(n||'').toLowerCase().split(/[^a-zäöüß0-9]+/).find(w=>w.length>=3)||'';
+const GENERIC_WORDS=new Set(['kredit','auto','autokredit','darlehen','kreditkarte','kreditkarten','privat','privatkredit','schulden','rate','raten','bank','konto','finanzierung','ratenkredit','studiendarlehen']);
+const firstWord=n=>String(n||'').toLowerCase().split(/[^a-zäöüß0-9]+/).find(w=>w.length>=3&&!GENERIC_WORDS.has(w))||'';   // generic words would match unrelated bookings
 const debtTokens=d=>(d.match!=null?d.match:firstWord(d.name)).split(',').map(x=>x.trim().toLowerCase()).filter(x=>x.length>=3);
 /** All payments for a debt: manually recorded ones plus matching outgoing bank bookings (read-only). */
 function debtPayments(d){
@@ -1744,13 +1752,14 @@ function loadSample(){
   if(!S.income)S.income=3100;
   S.onboarded=true;save();
 }
-async function downloadFile(name,content,mime){
+async function downloadFile(name,content,mime){   // resolves false when the user cancelled
   // iOS home-screen apps: a plain download link navigates away – use the share sheet ("In Dateien sichern") instead
-  try{const f=new File([content],name,{type:mime});if(navigator.canShare&&navigator.canShare({files:[f]})){await navigator.share({files:[f],title:name});return;}}
-  catch(e){if(e&&e.name==='AbortError')return;}
+  try{const f=new File([content],name,{type:mime});if(navigator.canShare&&navigator.canShare({files:[f]})){await navigator.share({files:[f],title:name});return true;}}
+  catch(e){if(e&&e.name==='AbortError')return false;}
   const blob=new Blob([content],{type:mime});const url=URL.createObjectURL(blob);
   const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
+  return true;
 }
 const safeCell=v=>/^[=+\-@\t\r]/.test(String(v))?"'"+v:v;   // keep Excel from treating bank text as a formula
 const csvCell=v=>{const s=String(v);return /[;"\n\r]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;};
@@ -1911,8 +1920,12 @@ const ACT={
   },
   anaRange:id=>{U.anaRange=id;render();},
   // Settings
+  acceptFresh:()=>{loadBroken=false;save();render();},
   dismissBackup:()=>{U.backupDismiss=true;render();},
-  backup:()=>{S.lastBackup=todayISO();save();downloadFile(`debtfree-backup-${todayISO()}.json`,JSON.stringify({app:'DebtFree',exported:new Date().toISOString(),data:S},null,1),'application/json');toast('Backup gespeichert');render();},
+  backup:async()=>{
+    const ok=await downloadFile(`debtfree-backup-${todayISO()}.json`,JSON.stringify({app:'DebtFree',exported:new Date().toISOString(),data:S},null,1),'application/json');
+    if(ok!==false){S.lastBackup=todayISO();save();toast('Backup gespeichert');render();}
+  },
   restore:()=>$('file-backup').click(),
   clearRules:()=>{S.rules={};save();renderModal();toast('Zuordnungen zurückgesetzt');},
   pinChange:()=>{closeModal();showPin('setup');},
@@ -2007,7 +2020,7 @@ $('file-backup').addEventListener('change',async e=>{
     const data=j&&j.data?j.data:j;
     if(!data||!Array.isArray(data.debts)||!Array.isArray(data.transactions))throw new Error();
     confirmDialog('Backup einspielen?',`Aktuelle Daten werden ersetzt durch: ${data.debts.length} Schulden, ${data.transactions.length} Buchungen.`,'Ersetzen',()=>{
-      S=hydrate({...data,onboarded:true});save();render();toast('Backup eingespielt');
+      S=hydrate({...data,onboarded:true});loadBroken=false;save();render();toast('Backup eingespielt');
     });
   }catch{toast('Keine gültige DebtFree-Backupdatei','err');}
 });
