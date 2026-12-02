@@ -195,6 +195,10 @@ input[type=range]{width:100%;accent-color:var(--green);margin:10px 0 4px;height:
 .sch.h{color:var(--muted);font-size:11px;border-top:none}
 .li.skipped{opacity:.5}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.card.focus{border-color:rgba(0,229,160,.35);background:linear-gradient(160deg,rgba(0,229,160,.08),var(--card) 55%)}
+.focus-date{font-size:26px;font-weight:800;margin:2px 0 4px}
+.focus-sub{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:16px 0 2px}
+.chip.focus-chip{color:var(--green);border-color:rgba(0,229,160,.4);margin-left:4px;padding:2px 8px;font-size:11px}
 </style>
 </head>
 <body>
@@ -394,7 +398,7 @@ function recategorizeAll(){
 const SAMPLE_DEBTS=[
   {name:'Kreditkarten',balance:14000,orig:14000,apr:22,min:440,color:'#ff5c78',icon:'💳'},
   {name:'Privatkredit',balance:12000,orig:12000,apr:7,min:300,color:'#ffb344',icon:'🏦'},
-  {name:'Studiendarlehen',balance:10000,orig:10000,apr:2,min:22,color:'#5c9dff',icon:'🎓'},
+  {name:'Studiendarlehen',balance:10000,orig:10000,apr:2,min:110,color:'#5c9dff',icon:'🎓'},
 ];
 const DEFAULT_EXPENSES=[
   {name:'Miete',amount:1100,icon:'🏠'},{name:'Strom',amount:100,icon:'⚡'},
@@ -1295,12 +1299,48 @@ function renderHeader(f){
   </header>`;
 }
 
+/** In minimum-rate mode: if the whole free budget would give a working plan, offer it with one tap. */
+function totalPaidPct(){const o=sum(S.debts,d=>d.orig);return o>0?(1-sum(S.debts,d=>d.balance)/o)*100:0;}
+function budgetSwitchHint(f){
+  if(f.mode!=='min'||S.income<=0||f.budget<=f.minSum+1)return '';
+  const alt=simulate(S.debts,f.budget,S.strategy);
+  if(!alt.feasible)return '';
+  return `<div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span>Mit deinem freien Budget (${fmt(f.budget)}/Mo.) wärst du in <b>${durationText(alt.months)}</b> schuldenfrei.</span><button class="chipbtn on" data-act="planMode" data-id="budget">So rechnen</button></div>`;
+}
+/** Who gets how much this month: minimums everywhere, the rest to the focus debt of the chosen strategy. */
+function focusCard(f){
+  const active=S.debts.filter(d=>d.balance>0);
+  if(!active.length||!f.sim.feasible||!f.sim.months)return '';
+  const rows=[...active].map(d=>({d,amt:f.sim.first[d.id]||0,extra:Math.max(0,(f.sim.first[d.id]||0)-Math.min(d.min,d.balance))}))
+    .sort((a,b)=>b.extra-a.extra||b.amt-a.amt);
+  const total=sum(rows,r=>r.amt);
+  const focus=rows.find(r=>r.extra>0.5);
+  const next=[...active].filter(d=>f.sim.payoff[d.id]).sort((a,b)=>f.sim.payoff[a.id]-f.sim.payoff[b.id])[0];
+  return `<div class="card focus">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px">
+      <div><div class="hdr-lbl">Schuldenfrei</div><div class="focus-date">${monthsFromNow(f.sim.months)}</div>
+        <div class="note">in ${durationText(f.sim.months)} · Zinsen bis dahin <span class="num warnc">${fmt(f.sim.interest)}</span></div></div>
+      <button class="chipbtn" data-act="tab" data-id="plan">Plan</button>
+    </div>
+    <div class="focus-sub">Diesen Monat überweisen</div>
+    ${rows.map(r=>`<div class="bi"><span>${esc(r.d.icon)} ${esc(r.d.name)}${r===focus?' <span class="chip focus-chip">🎯 Fokus</span>':''}</span><span class="num">${fmt(r.amt)}${r.extra>0.5?` <span class="note">(+${fmt(r.extra)} extra)</span>`:''}</span></div>`).join('')}
+    <div class="bi total"><span>Gesamt</span><span class="num">${fmt(total)}</span></div>
+    <div class="note" style="margin-top:6px">${focus?`Alles über den Mindestraten geht an <b>${esc(focus.d.name)}</b> – ${S.strategy==='avalanche'?'höchster Zinssatz, spart am meisten Zinsen':'kleinster Betrag, schnellster Erfolg'}.`:f.mode==='min'?'Berechnet mit deinen Mindestraten. Jeder Euro extra verkürzt die Laufzeit – probier den Regler im Plan.':''}${next?` Als Nächstes weg: <b>${esc(next.name)}</b> (${monthsFromNow(f.sim.payoff[next.id])}).`:''}</div>
+  </div>`;
+}
 function planWarning(f){
   if(!S.debts.some(d=>d.balance>0))return '';
   const names=ids=>S.debts.filter(d=>ids.includes(d.id)).map(d=>esc(d.name)).join(', ');
   if(f.mode==='min'){
-    if(f.sim.reason==='nomin')return `<div class="alert a">Für <b>${names(f.sim.stalled)}</b> ist keine Mindestrate hinterlegt. Trage die monatliche Rate bei der Schuld ein („Bearbeiten“) – oder wechsle im Plan auf „Freies Budget“.</div>`;
-    if(f.sim.reason==='stall')return `<div class="alert r">Die Mindestrate von <b>${names(f.sim.stalled)}</b> deckt die Zinsen nicht – die Schuld würde nie getilgt. Erhöhe die Rate oder zahle zusätzlich.</div>`;
+    if(f.sim.reason==='nomin')return `<div class="alert a">Für <b>${names(f.sim.stalled)}</b> ist keine Mindestrate hinterlegt. Trage die monatliche Rate bei der Schuld ein („Bearbeiten“) – oder wechsle im Plan auf „Freies Budget“.${budgetSwitchHint(f)}</div>`;
+    if(f.sim.reason==='stall'){
+      const st=S.debts.filter(d=>f.sim.stalled.includes(d.id));
+      const noCover=st.filter(d=>d.min<=d.balance*d.apr/1200+0.005).map(d=>d.id);
+      const msg=noCover.length
+        ?`Die Mindestrate von <b>${names(noCover)}</b> deckt die Zinsen nicht – die Schuld würde nie getilgt. Erhöhe die Rate oder zahle zusätzlich.`
+        :`Mit der Mindestrate wäre <b>${names(f.sim.stalled)}</b> erst in über ${MAX_SIM_MONTHS/12} Jahren getilgt. Erhöhe die Rate oder zahle zusätzlich.`;
+      return `<div class="alert r">${msg}${budgetSwitchHint(f)}</div>`;
+    }
     if(S.income>0&&f.budget+0.5<f.minSum)return `<div class="alert r">Dein freies Budget (${fmt(f.budget)}) liegt unter deinen Mindestraten (${fmt(f.minSum)}). Es fehlen ${fmt(f.minSum-f.budget)} pro Monat – prüfe Einkommen und Fixkosten im Budget.</div>`;
     return '';
   }
@@ -1347,14 +1387,11 @@ function renderDash(f){
   return `
     ${planWarning(f)}
     ${backupNudge()}
+    ${focusCard(f)}
     <div class="row2">
       <div class="scard"><div class="scard-lbl">Für Schulden / Monat</div><div class="scard-val num ${f.budget>=0?'pos':'neg'}">${fmt(f.budget)}</div><div class="scard-hint">Einkommen − Fixkosten</div></div>
       <div class="scard"><div class="scard-lbl">${f.mode==='min'?'Spielraum / Monat':'Davon Extra-Tilgung'}</div><div class="scard-val num ${f.extra>=0?'pos':'neg'}">${fmt(f.extra)}</div><div class="scard-hint">${f.mode==='min'?'Budget − Mindestraten':'über Mindestraten'}</div></div>
     </div>
-    ${f.sim.feasible&&f.sim.months?`<div class="row2">
-      <div class="scard"><div class="scard-lbl">Schuldenfrei in</div><div class="scard-val num">${durationText(f.sim.months)}</div><div class="scard-hint">${monthsFromNow(f.sim.months)}</div></div>
-      <div class="scard"><div class="scard-lbl">Zinsen bis dahin</div><div class="scard-val num warnc">${fmt(f.sim.interest)}</div><div class="scard-hint">${f.mode==='min'?'bei Mindestrate':S.strategy==='avalanche'?'Lawine (höchste Zinsen zuerst)':'Schneeball (kleinste zuerst)'}</div></div>
-    </div>`:''}
     ${forecastCard()}
     ${budgetMini()}
     <div class="stitle"><span>Deine Schulden</span></div>
@@ -1537,7 +1574,7 @@ function renderPlan(f){
       <button class="${S.strategy==='avalanche'?'on':''}" data-act="strategy" data-id="avalanche">🏔️ Lawine</button>
       <button class="${S.strategy==='snowball'?'on':''}" data-act="strategy" data-id="snowball">⛄ Schneeball</button>
     </div>
-    <div class="note" style="margin:-4px 4px 12px">${S.strategy==='avalanche'?'Zusätzliches Geld geht zuerst an den höchsten Zinssatz.':'Zusätzliches Geld geht zuerst an die kleinste Schuld.'} ${cmp}</div>`:''}
+    <div class="note" style="margin:-4px 4px 12px">${S.strategy==='avalanche'?'Zusätzliches Geld geht zuerst an den höchsten Zinssatz.':'Zusätzliches Geld geht zuerst an die kleinste Schuld.'}${minMode&&!U.whatIf?' Bei „Mindestrate“ wirkt das nur auf Extra-Zahlungen (Regler unten).':''} ${cmp}</div>`:''}
     ${f.sim.feasible?`
     <div class="plan-hero">
       <div class="hdr-lbl">Schuldenfrei in</div>
@@ -1955,10 +1992,12 @@ const ACT={
     const snap=JSON.parse(JSON.stringify(before));
     const intr=before.apr>0&&$('f-int')?.checked!==false?Math.min(amt,payInterest(before,date)):0;
     const eff=Math.min(amt,before.balance+intr);   // an overpayment is only logged up to the remaining balance
+    const pctBefore=totalPaidPct();
     S.debts=S.debts.map(d=>d.id!==id?d:{...d,balance:round2(Math.max(0,d.balance-(eff-intr))),payments:[...d.payments,{date,amount:round2(eff),...(intr>0?{interest:round2(intr)}:{})}].slice(-600)});
     save();closeModal();render();
     const now=S.debts.find(d=>d.id===id);
-    toast(now.balance<=0?`🎉 ${now.name} ist abbezahlt!`:`${fmt2(eff)} verbucht${intr>0?` (davon Zinsen ${fmt2(intr)})`:''} 💪`,'ok',()=>{S.debts=S.debts.map(d=>d.id===id?snap:d);save();render();});
+    const ms=[25,50,75].filter(m=>pctBefore<m&&totalPaidPct()>=m).pop();
+    toast(now.balance<=0?`🎉 ${now.name} ist abbezahlt!`:ms?`🏆 Meilenstein: ${ms} % deiner Schulden getilgt!`:`${fmt2(eff)} verbucht${intr>0?` (davon Zinsen ${fmt2(intr)})`:''} 💪`,'ok',()=>{S.debts=S.debts.map(d=>d.id===id?snap:d);save();render();});
   },
   linkPayee:(id,el)=>{
     const name=el.dataset.name.toLowerCase().replace(/[,;]/g,' ').replace(/\s+/g,' ').trim().slice(0,40);
