@@ -199,6 +199,12 @@ input[type=range]{width:100%;accent-color:var(--green);margin:10px 0 4px;height:
 .focus-date{font-size:26px;font-weight:800;margin:2px 0 4px}
 .focus-sub{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:16px 0 2px}
 .chip.focus-chip{color:var(--green);border-color:rgba(0,229,160,.4);margin-left:4px;padding:2px 8px;font-size:11px}
+.cal-row{display:flex;gap:10px;padding:8px 0;border-top:1px solid var(--border)}
+.cal-m{min-width:64px;display:flex;flex-direction:column;font-size:13px}.cal-m .num{color:var(--muted);font-size:12px}
+.cal-d{display:flex;flex-wrap:wrap;gap:4px;align-items:center}.cal-d .chip{font-size:11px;padding:2px 8px}
+.chip.cal-done{color:var(--green);border-color:rgba(0,229,160,.4)}
+.card.refi{border-color:rgba(255,179,68,.35)}
+.wiz-steps{display:flex;gap:6px;margin-bottom:12px}.wiz-steps span{flex:1;height:4px;border-radius:4px;background:var(--border)}.wiz-steps span.on{background:var(--green)}
 </style>
 </head>
 <body>
@@ -456,7 +462,10 @@ function normalizeDebt(d){
   const balance=Math.max(0,parseNum(d.balance)||0);
   return {id:String(d.id??uid()),name:String(d.name||'Schuld'),balance,orig:Math.max(balance,parseNum(d.orig)||balance),
     apr:Math.max(0,parseNum(d.apr)||0),min:Math.max(0,parseNum(d.min)||0),color:safeColor(d.color),icon:String(d.icon||'💳'),
-    payments:Array.isArray(d.payments)?d.payments.filter(p=>p&&/^\d{4}-\d{2}-\d{2}$/.test(p.date)&&parseNum(p.amount)>0).map(p=>({date:p.date,amount:round2(parseNum(p.amount)),...(parseNum(p.interest)>0?{interest:round2(parseNum(p.interest))}:{})})):[],
+    payments:Array.isArray(d.payments)?d.payments.filter(p=>p&&/^\d{4}-\d{2}-\d{2}$/.test(p.date)&&parseNum(p.amount)>0).map(p=>({date:p.date,amount:round2(parseNum(p.amount)),...(parseNum(p.interest)>0?{interest:round2(parseNum(p.interest))}:{}),...(p.tx?{tx:String(p.tx)}:{})})):[],
+    // since: date the balance was last entered by hand – only bank payments after it may reduce the balance
+    since:/^\d{4}-\d{2}-\d{2}$/.test(d.since)?d.since:todayISO(),
+    ...(+d.due>=1&&+d.due<=31?{due:Math.round(+d.due)}:{}),
     ...(typeof d.match==='string'?{match:d.match.slice(0,80)}:{})};
 }
 function normalizeTx(t){
@@ -493,7 +502,7 @@ let loadBroken=false;
 function load(){
   let cur=null;try{cur=localStorage.getItem(STORE_KEY);}catch{}
   if(cur){
-    try{S=hydrate(JSON.parse(cur));}
+    try{const raw=JSON.parse(cur);S=hydrate(raw);if(Array.isArray(raw.debts)&&raw.debts.some(d=>d&&!d.since))save();}
     catch(e){   // stored data unreadable: keep it untouched (plus a copy) until the user decides
       console.error('Laden fehlgeschlagen',e);loadBroken=true;
       try{localStorage.setItem('df4_corrupt',cur);}catch{}
@@ -1300,6 +1309,105 @@ function renderHeader(f){
 }
 
 /** In minimum-rate mode: if the whole free budget would give a working plan, offer it with one tap. */
+// ── Bank payments → debt balance ─────────────────────────────────────────────
+/** Imported debits that match a debt, are newer than its hand-entered balance and are not booked yet. */
+function pendingBank(d){
+  if(!(d.balance>0))return [];
+  const res=debtTokens(d).map(wordRe);if(!res.length)return [];
+  const done=new Set(d.payments.map(p=>p.tx).filter(Boolean));
+  return S.transactions.filter(t=>t.type==='ausgabe'&&t.src==='import'&&t.date>d.since&&!done.has(t.id)&&!t.skip
+      &&res.some(re=>re.test((t.description+' '+t.purpose).toLowerCase()))
+      &&!d.payments.some(p=>!p.tx&&Math.abs(p.amount-t.amount)<0.015&&Math.abs(dayNum(p.date)-dayNum(t.date))<=5))
+    .sort((a,b)=>a.date.localeCompare(b.date));
+}
+function bankSyncCard(){
+  const rows=S.debts.map(d=>({d,list:pendingBank(d)})).filter(r=>r.list.length);
+  if(!rows.length)return '';
+  return `<div class="alert g"><b>🏦 Neue Raten im Kontoauszug</b>
+    ${rows.map(r=>`<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:8px;flex-wrap:wrap">
+      <span>${esc(r.d.icon)} ${esc(r.d.name)}: ${r.list.length}× · <b class="num">${fmt2(sum(r.list,t=>t.amount))}</b><span class="note"> (${r.list.map(t=>fmtDate(t.date)).slice(0,3).join(', ')}${r.list.length>3?' …':''})</span></span>
+      <span style="display:flex;gap:6px"><button class="chipbtn on" data-act="applyBank" data-id="${esc(r.d.id)}">Anrechnen</button><button class="chipbtn" data-act="ignoreBank" data-id="${esc(r.d.id)}">Ignorieren</button></span></div>`).join('')}
+    <div class="note" style="margin-top:8px">„Anrechnen“ bucht die Raten als Zahlung (Zinsanteil geschätzt) und senkt den Restbetrag.</div></div>`;
+}
+
+// ── Due dates & reminders ────────────────────────────────────────────────────
+function nextDue(day,from=todayISO()){
+  const y=+from.slice(0,4),m=+from.slice(5,7),dd=+from.slice(8,10);
+  const mk=(yy,mm)=>{const last=new Date(Date.UTC(yy,mm,0)).getUTCDate();return `${yy}-${String(mm).padStart(2,'0')}-${String(Math.min(day,last)).padStart(2,'0')}`;};
+  const cur=mk(y,m);if(+cur.slice(8,10)>=dd)return cur;
+  return m===12?mk(y+1,1):mk(y,m+1);
+}
+function upcoming(days=10,f=figures()){
+  const today=todayISO(),t0=dayNum(today),out=[];
+  for(const d of S.debts){if(!(d.balance>0)||!d.due)continue;const n=nextDue(d.due);out.push({date:n,name:d.name,icon:d.icon,amount:f.sim.first[d.id]||d.min,debt:true});}
+  const tokens=S.debts.flatMap(d=>debtTokens(d).map(wordRe));
+  if(S.transactions.length)for(const c of detectRecurring('ausgabe')){
+    if(!c.active||!c.next||c.next<today)continue;
+    if(S.debts.some(d=>d.due)&&tokens.some(re=>re.test(c.name.toLowerCase())))continue;   // already listed as a debt rate
+    out.push({date:c.next,name:c.name,icon:'🔁',amount:c.amount});
+  }
+  return out.filter(x=>dayNum(x.date)-t0<=days).sort((a,b)=>a.date.localeCompare(b.date)||b.amount-a.amount);
+}
+function relDay(iso){const n=dayNum(iso)-dayNum(todayISO());return n===0?'heute':n===1?'morgen':`in ${n} Tagen`;}
+function upcomingCard(f){
+  const act=S.debts.filter(d=>d.balance>0);
+  if(!act.length)return '';
+  const list=upcoming(10,f),noDue=!act.some(d=>d.due);
+  if(!list.length&&!noDue)return '';
+  return `<div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px"><b>📅 Demnächst fällig</b>${act.some(d=>d.due)?'<button class="chipbtn" data-act="exportIcs">In Kalender</button>':''}</div>
+    ${list.length?list.slice(0,6).map(x=>`<div class="bi"><span>${esc(x.icon)} ${esc(x.name.slice(0,26))} <span class="note">· ${fmtDate(x.date).slice(0,6)} ${relDay(x.date)}</span></span><span class="num">${x.debt?'':'≈ '}${fmt(x.amount)}</span></div>`).join('')
+      :'<div class="note" style="margin-top:6px">In den nächsten 10 Tagen ist nichts fällig.</div>'}
+    ${noDue?`<div class="note" style="margin-top:8px">Tipp: Trage bei deinen Schulden den Fälligkeitstag ein („Bearbeiten“) – dann erinnert dich die App und du kannst alle Termine mit Erinnerung in deinen Kalender übernehmen.</div>`:''}
+  </div>`;
+}
+function icsText(){
+  const esc2=v=>String(v).replace(/\\/g,'\\\\').replace(/[,;]/g,m=>'\\'+m).replace(/\n/g,'\\n');
+  const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/\.\d+Z$/,'Z');
+  const f=figures(),ev=[];
+  const add=(uid,date,title,desc,rrule)=>ev.push(['BEGIN:VEVENT',`UID:${uid}@debtfree`,`DTSTAMP:${stamp}`,`DTSTART;VALUE=DATE:${date.replace(/-/g,'')}`,
+    `RRULE:${rrule}`,`SUMMARY:${esc2(title)}`,`DESCRIPTION:${esc2(desc)}`,'BEGIN:VALARM','ACTION:DISPLAY',`DESCRIPTION:${esc2(title)}`,'TRIGGER:-PT15H','END:VALARM','END:VEVENT'].join('\r\n'));
+  for(const d of S.debts){
+    if(!(d.balance>0)||!d.due)continue;
+    const amt=f.sim.first[d.id]||d.min,end=f.sim.feasible&&f.sim.payoff[d.id]?`;COUNT=${f.sim.payoff[d.id]}`:'';
+    add('debt-'+d.id,nextDue(d.due),`${d.name}: Rate ${fmt(amt)}`,`DebtFree: Rate für ${d.name} fällig. Laut Plan ${fmt(amt)}.`,`FREQ=MONTHLY;BYMONTHDAY=${d.due>28?-1:d.due}${end}`);
+  }
+  if(S.transactions.length)for(const c of detectRecurring('ausgabe')){
+    if(!c.active||!c.next)continue;
+    add('contract-'+String(c.id).replace(/[^a-z0-9]/gi,'').slice(0,40),c.next,`${c.name}: ${fmt2(c.amount)}`,`DebtFree: wiederkehrende Abbuchung (${c.cadence.n}).`,`FREQ=MONTHLY;INTERVAL=${c.cadence.k}`);
+  }
+  return ev.length?['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//DebtFree//DE','CALSCALE:GREGORIAN','X-WR-CALNAME:DebtFree',...ev,'END:VCALENDAR'].join('\r\n')+'\r\n':'';
+}
+
+// ── Payoff calendar & refinancing ────────────────────────────────────────────
+function calendarCard(simS){
+  const tr=(simS&&simS.trace)||[];if(!tr.length)return '';
+  const byId=Object.fromEntries(S.debts.map(d=>[d.id,d]));
+  const shown=U.showAllCal?tr:tr.slice(0,12);
+  return `<div class="card"><b>📆 Monat für Monat</b>
+    <div class="note" style="margin:2px 0 8px">Was du in jedem Monat an welche Schuld zahlst – und wann eine wegfällt.</div>
+    ${shown.map(t=>{const paid=t.rows.filter(r=>r.pay>0.005),done=t.rows.filter(r=>r.bal<=0&&simS.payoff[r.id]===t.m);
+      return `<div class="cal-row"><div class="cal-m"><b>${monthShort(t.m)}</b><span class="num">${fmt(sum(paid,r=>r.pay))}</span></div>
+        <div class="cal-d">${paid.map(r=>`<span class="chip">${esc(byId[r.id]?.icon||'')} ${fmt(r.pay)}</span>`).join('')}${done.map(r=>`<span class="chip cal-done">🎉 ${esc(byId[r.id]?.name||'')} getilgt</span>`).join('')}</div></div>`;}).join('')}
+    ${tr.length>12?`<button class="btn-g" style="margin-top:8px" data-act="toggleCal">${U.showAllCal?'Weniger anzeigen':`Alle ${tr.length} Monate anzeigen`}</button>`:''}
+  </div>`;
+}
+function refiCard(f){
+  const rate=U.refiRate??6.9;
+  const hi=S.debts.filter(d=>d.balance>=500&&d.apr>=rate+2);
+  if(!hi.length||!f.sim.feasible)return '';
+  const mod=S.debts.map(d=>hi.includes(d)?{...d,apr:rate}:d);
+  const alt=f.mode==='min'?simulate(mod,f.minSum,S.strategy,0,{rollover:false}):simulate(mod,f.budget,S.strategy);
+  if(!alt.feasible)return '';
+  const di=f.sim.interest-alt.interest,dm=f.sim.months-alt.months;
+  if(di<50)return '';
+  return `<div class="card refi"><b>💡 Umschulden prüfen</b>
+    <div style="margin:8px 0">${hi.map(d=>`${esc(d.icon)} ${esc(d.name)} (${fmtNum(d.apr)} %)`).join(', ')} – zusammen ${fmt(sum(hi,d=>d.balance))}. Zu
+      <span class="aedit" style="display:inline-flex"><input class="einput" style="width:52px" inputmode="decimal" value="${esc(fmtNum(rate))}" data-change="refiRate" aria-label="Zinssatz neuer Kredit"/><span class="esign">%</span></span>
+      umgeschuldet, bei gleicher Rate: <b class="pos">−${fmt(di)} Zinsen</b>${dm>0?` und <b class="pos">${dm} ${dm===1?'Monat':'Monate'} früher</b> schuldenfrei`:''}.</div>
+    <div class="note">Richtwert, keine Beratung. Vergleiche den effektiven Jahreszins, frage nach Vorfälligkeitsentschädigung und Gebühren und nutze Schufa-neutrale Konditionsanfragen. Dispo und Kreditkarte sind meist am teuersten.</div>
+  </div>`;
+}
 function totalPaidPct(){const o=sum(S.debts,d=>d.orig);return o>0?(1-sum(S.debts,d=>d.balance)/o)*100:0;}
 function budgetSwitchHint(f){
   if(f.mode!=='min'||S.income<=0||f.budget<=f.minSum+1)return '';
@@ -1386,8 +1494,10 @@ function renderDash(f){
   const recent=S.transactions.slice(0,4);
   return `
     ${planWarning(f)}
+    ${bankSyncCard()}
     ${backupNudge()}
     ${focusCard(f)}
+    ${upcomingCard(f)}
     <div class="row2">
       <div class="scard"><div class="scard-lbl">Für Schulden / Monat</div><div class="scard-val num ${f.budget>=0?'pos':'neg'}">${fmt(f.budget)}</div><div class="scard-hint">Einkommen − Fixkosten</div></div>
       <div class="scard"><div class="scard-lbl">${f.mode==='min'?'Spielraum / Monat':'Davon Extra-Tilgung'}</div><div class="scard-val num ${f.extra>=0?'pos':'neg'}">${fmt(f.extra)}</div><div class="scard-hint">${f.mode==='min'?'Budget − Mindestraten':'über Mindestraten'}</div></div>
@@ -1523,7 +1633,7 @@ function ledgerCard(d){
     ${sug.length?`<div class="alert a" style="margin-top:10px">Passende Abbuchungen gefunden – gehört eine davon zu dieser Schuld?<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${sug.map(x=>`<button class="chipbtn on" data-act="linkPayee" data-id="${esc(d.id)}" data-name="${esc(x.name)}">${esc(x.name.slice(0,26))} · ${x.n}× ${fmt2(x.amount)}</button>`).join('')}</div></div>`:''}
     ${list.length>10?`<button class="btn-g" style="margin-top:8px" data-act="toggleAllPay">${U.showAllPay?'Weniger anzeigen':`Alle ${list.length} anzeigen`}</button>`:''}
     <div class="btn-row"><button class="btn-g" data-act="pay" data-id="${esc(d.id)}">＋ Zahlung erfassen</button><button class="btn-g" data-act="editDebt" data-id="${esc(d.id)}">Erkennung ändern</button></div>
-    <div class="note" style="margin-top:8px">Zahlungen aus dem Kontoauszug werden nur angezeigt und ändern den Restbetrag nicht. Manuell erfasste Zahlungen verringern ihn.</div>
+    <div class="note" style="margin-top:8px">Manuell erfasste Zahlungen verringern den Restbetrag. Raten aus dem Kontoauszug nach dem ${fmtDate(d.since)} (Stand deines Restbetrags) kannst du in der Übersicht mit einem Tipp anrechnen.</div>
   </div>`;
 }
 function scheduleCard(d,f,simS){
@@ -1606,6 +1716,8 @@ function renderPlan(f){
           ${f.sim.feasible&&m?`<span class="chip">✓ getilgt ${monthsFromNow(m)}</span><span class="chip">⏱ ${durationText(m)}</span>`:'<span class="chip">kein Termin absehbar</span>'}
         </div>
       </div>`;}).join('')}`:''}
+    ${simS?calendarCard(simS):''}
+    ${refiCard(f)}
     <div class="stitle"><span>${multi?'Details je Schuld':`Details · ${esc(pick.name)}`}</span></div>
     ${multi?`<div class="chips" role="group" aria-label="Schuld wählen">${active.map(d=>`<button class="chipbtn ${d.id===pick.id?'on':''}" data-act="planDebt" data-id="${esc(d.id)}">${esc(d.icon)} ${esc(d.name)}</button>`).join('')}</div>`:''}
     ${ledgerCard(pick)}
@@ -1793,15 +1905,17 @@ function renderModal(){
     const d=m.id?S.debts.find(x=>x.id===m.id):null;
     const v=d||{name:'',balance:'',orig:'',apr:'',min:'',icon:DEBT_ICONS[S.debts.length%DEBT_ICONS.length],color:DEBT_COLORS[S.debts.length%DEBT_COLORS.length]};
     m.icon??=v.icon;
-    inner=`<div class="mtitle">${d?'Schuld bearbeiten':'Neue Schuld'}</div>
+    inner=`${m.wizard?'<div class="wiz-steps" aria-label="Schritt 3 von 3"><span class="on"></span><span class="on"></span><span class="on"></span></div>':''}<div class="mtitle">${d?'Schuld bearbeiten':m.wizard?'3 · Deine erste Schuld':'Neue Schuld'}</div>
+      ${m.wizard?'<div class="note" style="margin:-6px 0 12px">Kreditkarte, Ratenkredit, Dispo … Weitere kannst du danach mit ＋ hinzufügen. Restbetrag und Rate stehen auf deinem Kontoauszug oder im Online-Banking.</div>':''}
       <div class="emoji-row" role="group" aria-label="Symbol">${DEBT_ICONS.map(i=>`<button type="button" class="${m.icon===i?'on':''}" data-act="pickIcon" data-id="${i}">${i}</button>`).join('')}</div>
       ${field('f-name','Bezeichnung',v.name,'placeholder="z. B. Kreditkarte" autofocus maxlength="40"')}
       <div class="grid2"><div>${field('f-bal','Aktueller Restbetrag (€)',v.balance===''?'':fmtNum(v.balance),'inputmode="decimal" placeholder="5.000"')}</div>
         <div>${field('f-apr','Zinssatz p. a. (%)',v.apr===''?'':fmtNum(v.apr),'inputmode="decimal" placeholder="12,9"')}</div></div>
       <div class="grid2"><div>${field('f-min','Mindestrate / Monat (€)',v.min===''?'':fmtNum(v.min),'inputmode="decimal" placeholder="150"')}</div>
         <div>${field('f-orig','Ursprünglicher Betrag (€)',v.orig===''?'':fmtNum(v.orig),'inputmode="decimal" placeholder="optional"')}</div></div>
+      ${field('f-due','Fällig am (Tag im Monat, für Erinnerungen)',d&&d.due?String(d.due):'','inputmode="numeric" placeholder="z. B. 1 – optional" maxlength="2"')}
       ${field('f-match','Zahlungen im Kontoauszug erkennen (Suchbegriffe, Komma)',d?(d.match!=null?d.match:firstWord(d.name)):'','placeholder="z. B. ING" maxlength="80"')}
-      <div class="note" style="margin:-6px 2px 12px">Buchungen mit diesen Begriffen im Empfänger oder Verwendungszweck erscheinen im Plan unter „Bisher gezahlt“.</div>
+      <div class="note" style="margin:-6px 2px 12px">Buchungen mit diesen Begriffen im Empfänger oder Verwendungszweck erscheinen im Plan unter „Bisher gezahlt“ – neue Raten kannst du mit einem Tipp auf den Restbetrag anrechnen.</div>
       <div class="note" style="margin:-4px 2px 14px">Tipp: Den Restbetrag regelmäßig mit dem Kontoauszug abgleichen – Zinsen erhöhen ihn zwischen den Zahlungen.</div>
       ${d&&d.payments.length?`<div class="lbl">Letzte Zahlungen</div><div class="note" style="margin-bottom:12px">${d.payments.slice(-5).reverse().map(p=>`${fmtDate(p.date)}: ${fmt2(p.amount)}`).join('<br>')}</div>`:''}
       <div class="btn-row"><button class="btn-g" data-act="close">Abbrechen</button><button class="btn-p" data-act="saveDebt">Speichern</button></div>
@@ -1850,19 +1964,26 @@ function renderModal(){
       <div class="set-row"><div><b>PIN-Sperre</b><div class="note">${pinOn?'Aktiv · sperrt nach 5 Min. im Hintergrund':'Aus'}</div></div>
         <div style="display:flex;gap:8px">${pinOn?'<button class="chipbtn" data-act="pinChange">Ändern</button><button class="chipbtn" data-act="pinOff">Aus</button>':'<button class="chipbtn on" data-act="pinChange">Einrichten</button>'}</div></div>
       <div class="set-row"><div><b>Backup erstellen</b><div class="note">Alle Daten als Datei sichern – z. B. vor einem Gerätewechsel</div></div><button class="chipbtn" data-act="backup">Sichern</button></div>
+      <div class="set-row"><div><b>Termine in Kalender</b><div class="note">Raten & Abos als Kalenderdatei (.ics) mit Erinnerung am Vortag</div></div><button class="chipbtn" data-act="exportIcs">Exportieren</button></div>
       <div class="set-row"><div><b>Backup einspielen</b><div class="note">Ersetzt die aktuellen Daten</div></div><button class="chipbtn" data-act="restore">Laden</button></div>
       <div class="set-row"><div><b>Gelernte Kategorien</b><div class="note">${Object.keys(S.rules).length} Händler-Zuordnungen</div></div>${Object.keys(S.rules).length?'<button class="chipbtn" data-act="clearRules">Zurücksetzen</button>':''}</div>
       <div class="set-row"><div><b>Alle Daten löschen</b><div class="note">Schulden, Budget, Buchungen und PIN</div></div><button class="chipbtn" style="color:var(--red);border-color:rgba(255,92,120,.5)" data-act="wipe">Löschen</button></div>
       <div class="note" style="margin:14px 2px">🔒 Deine Daten bleiben ausschließlich in diesem Browser auf diesem Gerät. Nichts wird an einen Server gesendet. Die PIN schützt vor neugierigen Blicken, ist aber keine Verschlüsselung.</div>
       <button class="btn-g" data-act="close">Schließen</button>`;
   }else if(m.type==='welcome'){
-    inner=`<div class="mtitle">Willkommen bei DebtFree 👋</div>
-      <div class="note" style="margin-bottom:14px;font-size:14px">In drei Schritten zu deinem Tilgungsplan:<br><br>
-        <b style="color:var(--text)">1.</b> Nettoeinkommen eintragen<br>
-        <b style="color:var(--text)">2.</b> Fixkosten im <b style="color:var(--text)">Budget</b> anpassen<br>
-        <b style="color:var(--text)">3.</b> Schulden anlegen → fertig</div>
-      ${field('f-inc','Monatliches Nettoeinkommen (€)','','inputmode="decimal" placeholder="z. B. 2.800" autofocus')}
-      <div class="btn-row"><button class="btn-g" data-act="welcomeSample">Beispieldaten</button><button class="btn-p" data-act="welcomeGo">Los geht’s</button></div>`;
+    inner=`<div class="wiz-steps" aria-label="Schritt 1 von 3"><span class="on"></span><span></span><span></span></div>
+      <div class="mtitle">Willkommen bei DebtFree 👋</div>
+      <div class="note" style="margin-bottom:14px;font-size:14px">In 3 kurzen Schritten zu deinem persönlichen Tilgungsplan. Alles bleibt auf deinem Gerät.</div>
+      ${field('f-inc','1 · Monatliches Nettoeinkommen (€)',S.income?fmtNum(S.income):'','inputmode="decimal" placeholder="z. B. 2.800" autofocus')}
+      <div class="btn-row"><button class="btn-g" data-act="welcomeSample">Beispieldaten</button><button class="btn-p" data-act="welcomeGo">Weiter</button></div>`;
+  }else if(m.type==='wizExp'){
+    const tot=sum(S.expenses,e=>e.amount);
+    inner=`<div class="wiz-steps" aria-label="Schritt 2 von 3"><span class="on"></span><span class="on"></span><span></span></div>
+      <div class="mtitle">2 · Deine festen Kosten</div>
+      <div class="note" style="margin-bottom:12px">Grobe Werte reichen – du kannst sie später im Budget genauer machen oder per Kontoauszug-Import erkennen lassen.</div>
+      ${S.expenses.map(e=>`<div class="bi"><label for="wx-${esc(e.id)}">${esc(e.icon)} ${esc(e.name)}</label><div class="aedit"><input id="wx-${esc(e.id)}" class="einput" inputmode="decimal" value="${esc(fmtNum(e.amount))}" data-change="expAmount" data-id="${esc(e.id)}"/><span class="esign">€</span></div></div>`).join('')}
+      <div class="bi total"><span>Bleibt für Schulden</span><span class="num ${S.income-tot>=0?'pos':'neg'}" id="wx-free">${fmt(S.income-tot)}</span></div>
+      <div class="btn-row"><button class="btn-g" data-act="welcomeBack">Zurück</button><button class="btn-p" data-act="wizDebt">Weiter</button></div>`;
   }else if(m.type==='review'){
     const groups=reviewGroups();
     const opts=(type,cur)=>(type==='einnahme'?INCOME_CATS:EXPENSE_CATS).map(c=>`<option ${c===cur?'selected':''} value="${esc(c)}">${esc(c)}</option>`).join('');
@@ -1955,9 +2076,40 @@ const ACT={
   welcomeGo:()=>{
     const inc=parseNum(val('f-inc'));
     if(!(inc>0)){toast('Bitte Einkommen eingeben','err');return;}
-    S.income=round2(inc);S.onboarded=true;save();closeModal();render();
-    openModal({type:'debt'});
+    S.income=round2(inc);S.onboarded=true;save();render();
+    openModal({type:'wizExp'});
   },
+  welcomeBack:()=>openModal({type:'welcome'}),
+  wizDebt:()=>{render();openModal({type:'debt',wizard:true});},
+  // Bank payments → balance
+  applyBank:id=>{
+    const d0=S.debts.find(d=>d.id===id);if(!d0)return;
+    const list=pendingBank(d0);if(!list.length)return;
+    const snap=JSON.parse(JSON.stringify(d0)),pctBefore=totalPaidPct();
+    let d={...d0,payments:[...d0.payments]};
+    for(const t of list){
+      if(d.balance<=0)break;
+      const intr=d.apr>0?Math.min(t.amount,payInterest(d,t.date)):0;
+      const eff=Math.min(t.amount,d.balance+intr);
+      d={...d,balance:round2(Math.max(0,d.balance-(eff-intr))),payments:[...d.payments,{date:t.date,amount:round2(eff),...(intr>0?{interest:round2(intr)}:{}),tx:t.id}]};
+    }
+    d.payments=d.payments.slice(-600);
+    S.debts=S.debts.map(x=>x.id===id?d:x);save();render();
+    const ms=[25,50,75].filter(m=>pctBefore<m&&totalPaidPct()>=m).pop();
+    toast(d.balance<=0?`🎉 ${d.name} ist abbezahlt!`:ms?`🏆 Meilenstein: ${ms} % deiner Schulden getilgt!`:`${list.length} ${list.length===1?'Rate':'Raten'} angerechnet · Rest ${fmt(d.balance)}`,'ok',()=>{S.debts=S.debts.map(x=>x.id===id?snap:x);save();render();});
+  },
+  ignoreBank:id=>{
+    const d0=S.debts.find(d=>d.id===id);if(!d0)return;const list=pendingBank(d0);if(!list.length)return;
+    const prev=d0.since,last=list[list.length-1].date;
+    S.debts=S.debts.map(x=>x.id===id?{...x,since:last}:x);save();render();
+    toast('Ignoriert','ok',()=>{S.debts=S.debts.map(x=>x.id===id?{...x,since:prev}:x);save();render();});
+  },
+  exportIcs:async()=>{
+    const t=icsText();
+    if(!t){toast('Keine Termine: trage bei einer Schuld den Fälligkeitstag ein','err');return;}
+    if(await downloadFile('debtfree-termine.ics',t,'text/calendar'))toast('Kalenderdatei erstellt – öffnen, um die Termine zu übernehmen');
+  },
+  toggleCal:()=>{U.showAllCal=!U.showAllCal;render();},
   // Debts
   addDebt:()=>openModal({type:'debt'}),
   editDebt:id=>openModal({type:'debt',id}),
@@ -1969,13 +2121,17 @@ const ACT={
     if(!(bal>=0)){toast('Restbetrag ist ungültig','err');return;}
     if(!(apr>=0&&apr<100)){toast('Zinssatz ist ungültig','err');return;}
     if(!(min>=0)){toast('Mindestrate ist ungültig','err');return;}
+    const dueIn=val('f-due'),due=dueIn?Math.round(parseNum(dueIn)):0;
+    if(dueIn&&!(due>=1&&due<=31)){toast('Fälligkeitstag: 1 bis 31','err');return;}
     const m=U.modal;
     if(m.id){
-      S.debts=S.debts.map(d=>{if(d.id!==m.id)return d;const o={...d,name,balance:round2(bal),apr,min:round2(min),icon:m.icon,orig:round2(Math.max(bal,orig>0?orig:d.orig))};if(match)o.match=match;else delete o.match;return o;});
+      S.debts=S.debts.map(d=>{if(d.id!==m.id)return d;const o={...d,name,balance:round2(bal),apr,min:round2(min),icon:m.icon,orig:round2(Math.max(bal,orig>0?orig:d.orig))};if(match)o.match=match;else delete o.match;
+        if(due)o.due=due;else delete o.due;if(Math.abs(round2(bal)-d.balance)>0.005)o.since=todayISO();return o;});
     }else{
-      S.debts.push(normalizeDebt({id:uid(),name,balance:round2(bal),orig:orig>0?orig:bal,apr,min,icon:m.icon,color:DEBT_COLORS[S.debts.length%DEBT_COLORS.length],...(match?{match}:{})}));
+      S.debts.push(normalizeDebt({id:uid(),name,balance:round2(bal),orig:orig>0?orig:bal,apr,min,icon:m.icon,color:DEBT_COLORS[S.debts.length%DEBT_COLORS.length],since:todayISO(),...(due?{due}:{}),...(match?{match}:{})}));
     }
     S.onboarded=true;save();closeModal();render();toast(m.id?'Gespeichert':'Schuld hinzugefügt');
+    if(!m.id&&m.wizard)setTimeout(()=>toast('🎉 Fertig! Oben siehst du, wann du schuldenfrei bist und was du diesen Monat überweist.'),2600);
   },
   delDebt:id=>{
     const d=S.debts.find(x=>x.id===id);
@@ -2145,7 +2301,9 @@ document.addEventListener('focusout',e=>{
 document.addEventListener('change',e=>{
   const el=e.target;const k=el.dataset.change;if(!k)return;
   if(k==='income'){const v=parseNum(el.value);if(v>=0){S.income=round2(v);save();}else toast('Ungültiger Betrag','err');softRender();}
-  else if(k==='expAmount'){const v=parseNum(el.value);if(v>=0){S.expenses=S.expenses.map(x=>x.id===el.dataset.id?{...x,amount:round2(v)}:x);save();}else toast('Ungültiger Betrag','err');softRender();}
+  else if(k==='expAmount'){const v=parseNum(el.value);if(v>=0){S.expenses=S.expenses.map(x=>x.id===el.dataset.id?{...x,amount:round2(v)}:x);save();}else toast('Ungültiger Betrag','err');
+    const wf=$('wx-free');if(wf){const fr=S.income-sum(S.expenses,e=>e.amount);wf.textContent=fmt(fr);wf.className='num '+(fr>=0?'pos':'neg');}softRender();}
+  else if(k==='refiRate'){const v=parseNum(el.value);if(v>=0&&v<30){U.refiRate=v;render();}else toast('Zinssatz: 0 bis 30 %','err');}
   else if(k==='txCat'){U.txCat=el.value;U.txLimit=400;$('tx-list').innerHTML=txListHTML();}
   else if(k==='catBudget'){
     const v=el.value.trim()===''?0:parseNum(el.value);
