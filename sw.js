@@ -3,7 +3,7 @@
 // - Page navigations are network-first, so a new deploy reaches users on the next online start;
 //   the cached copy is used when offline.
 // - Other assets: cache-first with background refresh.
-const CACHE_NAME = 'debtfree-v6';
+const CACHE_NAME = 'debtfree-v7';
 const ASSETS = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', event => {
